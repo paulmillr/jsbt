@@ -184,6 +184,30 @@ export const workerCount = (spec: number, max: number = availableParallelism()):
   return Math.max(1, Math.min(count, cap));
 };
 export const jsbtWorkerLimit = (_defaultCount: number): number => workerCount(defaultWorkers());
+// Runs at most `limit` tasks at once; results resolve per task, in any order.
+export const createLimit = (limit: number) => {
+  let active = 0;
+  const queue: (() => void)[] = [];
+  const pump = (): void => {
+    while (active < limit && queue.length) {
+      active += 1;
+      queue.shift()!();
+    }
+  };
+  return <T>(fn: () => Promise<T> | T): Promise<T> =>
+    new Promise((resolve, reject) => {
+      queue.push(() => {
+        void Promise.resolve()
+          .then(fn)
+          .then(resolve, reject)
+          .finally(() => {
+            active -= 1;
+            pump();
+          });
+      });
+      pump();
+    });
+};
 export const camelParts = (parts: string[]): string =>
   parts.map((part, i) => (i ? part[0].toUpperCase() + part.slice(1) : part)).join('');
 export const fileUrl = (file: string): string => pathToFileURL(file).href;
@@ -736,6 +760,17 @@ export const withTempFile = async <T>(
     rm(file);
   }
 };
+// process.chdir is process-wide: concurrent example runs must share one outer withCwd
+// instead of per-run cwd switches, which restore stale dirs when they overlap.
+export const withCwd = async <T>(cwd: string, fn: () => Promise<T>): Promise<T> => {
+  const prev = process.cwd();
+  process.chdir(cwd);
+  try {
+    return await fn();
+  } finally {
+    process.chdir(prev);
+  }
+};
 export const runTempImport = async (cwd: string, opts: TempImportOpts): Promise<ExecRes> => {
   return withTempFile(cwd, opts, (file) => runImportFile(file, { cwd, execArgv: opts.execArgv }));
 };
@@ -816,71 +851,11 @@ const refAction = (head: string, ref: Ref): Action => {
     const [text, detail] = ref.issue.split('\n');
     if (detail) return action(text, detail);
   }
-  if (head === 'bytes') {
-    const hit = matchedAction(ref.issue, [
-      [
-        /^wrap (input|output) type with (TArg|TRet)<(.+)> \((bytes-(?:input|return))\)$/,
-        ([, mode, name, type, kind]) =>
-          action(`wrap ${mode} type with ${name}<...> (${kind})`, `${name}<${type}>`),
-      ],
-      [
-        /^wrap output type with Promise<TRet<(.+)>> \((bytes-return)\)$/,
-        ([, type, kind]) =>
-          action(`wrap output type with Promise<TRet<...>> (${kind})`, `Promise<TRet<${type}>>`),
-      ],
-      [
-        /^use Promise<TRet<(.+)>> instead of TRet<Promise<(.+)>> \((bytes-return)\)$/,
-        ([, good, bad, kind]) =>
-          good === bad
-            ? action(
-                `use Promise<TRet<...>> instead of TRet<Promise<...>> (${kind})`,
-                `Promise<TRet<${good}>>`
-              )
-            : undefined,
-      ],
-    ]);
-    if (hit) return hit;
-  }
   if (head === 'size') {
     const hit = matchedAction(ref.issue, [
       [
         /^unused \((.+?)\)(?: \((size)\))?$/,
         ([, detail, kind]) => action(`unused${kind ? ` (${kind})` : ''}`, `(${detail})`),
-      ],
-    ]);
-    if (hit) return hit;
-  }
-  if (head === 'jsr') {
-    const hit = matchedAction(ref.issue, [
-      [
-        /^(missing|fix) jsr export mapping; use (.+) -> (.+) \((jsr-export)\)$/,
-        ([, mode, key, file, kind]) =>
-          action(`${mode} jsr export mapping (${kind})`, `${key} -> ${file}`),
-      ],
-      [
-        /^remove unexpected jsr export mapping; drop (.+) -> (.+) \((jsr-export-extra)\)$/,
-        ([, key, file, kind]) =>
-          action(`remove unexpected jsr export mapping (${kind})`, `${key} -> ${file}`),
-      ],
-      [
-        /^fix jsr import mapping; use (.+) -> (.+) \((jsr-import)\)$/,
-        ([, key, file, kind]) => action(`fix jsr import mapping (${kind})`, `${key} -> ${file}`),
-      ],
-      [
-        /^remove unexpected jsr import mapping; drop (.+) -> (.+) \((jsr-import-extra)\)$/,
-        ([, key, file, kind]) =>
-          action(`remove unexpected jsr import mapping (${kind})`, `${key} -> ${file}`),
-      ],
-      [
-        new RegExp(
-          '^add (required publish entry|publish coverage for exported source graph); ' +
-            'use (.+) \\((jsr-publish(?:-required)?)\\)$'
-        ),
-        ([, what, file, kind]) => action(`add ${what} (${kind})`, file),
-      ],
-      [
-        /^remove non-source publish entry; drop (.+) \((jsr-publish-source)\)$/,
-        ([, file, kind]) => action(`remove non-source publish entry (${kind})`, file),
       ],
     ]);
     if (hit) return hit;

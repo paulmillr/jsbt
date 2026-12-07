@@ -14,11 +14,13 @@ plus the deps allowed by package.json `dependencies` and `.jsbtrc.json` `example
 import { basename, resolve } from 'node:path';
 import {
   compact,
+  createLimit,
   emptyResult,
   err,
   execText,
   firstText,
   guardChild,
+  jsbtWorkerLimit,
   loadTypeScriptApi,
   makeTypeCheck,
   pkgArgs,
@@ -27,11 +29,13 @@ import {
   recordIssue,
   reportIssues,
   runSelf,
-  runTempImport,
+  runImportFile,
   usageText,
   wantColor,
+  withCwd,
   withOwnRunDir,
   withRunDir,
+  withTempFile,
   type ExecRes,
   type Issue as LogIssue,
   type PkgArgs,
@@ -73,6 +77,7 @@ type TestApi = {
 
 const usage = usageText('readme', 'check-readme.ts');
 
+const EXAMPLE_WORKERS = 8;
 const JS = new Set(['cjs', 'javascript', 'js', 'mjs', 'node']);
 const SKIP = new Set(['kotlin', 'md', 'markdown', 'plaintext', 'text', 'txt']);
 const TS = new Set(['cts', 'mts', 'ts', 'tsx', 'typescript']);
@@ -168,14 +173,11 @@ const blockMode = (label: string, kind: Kind): Mode => {
   if (label === 'mjs') return 'mjs';
   return 'js';
 };
-const runCode = async (code: string, cwd: string, mode: Mode): Promise<ExecRes> => {
-  return runTempImport(cwd, {
-    code,
-    execArgv: mode === 'ts' ? [] : [],
-    ext: mode,
-    prefix: '.__readme-check-',
-  });
-};
+// No per-run cwd: blocks run concurrently under one outer withCwd (see utils.withCwd).
+const runCode = async (code: string, cwd: string, mode: Mode): Promise<ExecRes> =>
+  withTempFile(cwd, { code, ext: mode, prefix: '.__readme-check-' }, (file) =>
+    runImportFile(file, { execArgv: [] })
+  );
 const recordBlockIssue = (
   out: Result,
   issues: LogIssue[],
@@ -226,53 +228,44 @@ export const runCli = async (
         typeCheck ||= makeTypeCheck(ts, cwd, '.__readme-check.ts');
         return typeCheck(code);
       });
-    for (const block of blocks) {
-      if (!block.runnable || !block.kind) {
-        out.skipped += 1;
-        continue;
-      }
-      let failed = false;
+    type BlockIssue = { kind: string; level: 'error' | 'warn'; text: string };
+    const exec = opts.runCode || runCode;
+    // Examples are independent programs, so they run concurrently (slow KDF examples otherwise
+    // serialize the whole check); issues are recorded afterwards in README order.
+    const limit = createLimit(opts.runCode ? 1 : jsbtWorkerLimit(EXAMPLE_WORKERS));
+    const checkBlock = async (block: Block): Promise<BlockIssue[]> => {
       if (block.kind === 'ts') {
+        const found: BlockIssue[] = [];
         const errs = checkBlockTypes(block.code, ctx.runDir, ctx.pkgFile);
-        if (errs.length) {
-          failed = true;
-          recordBlockIssue(out, issues, 'error', ctx.readmeFile, block, compact(errs), 'type');
-        }
-        const exec = await Promise.resolve((opts.runCode || runCode)(block.code, ctx.runDir, 'ts'));
-        if (!exec.ok) {
-          failed = true;
-          recordBlockIssue(out, issues, 'error', ctx.readmeFile, block, execText(exec), 'exec');
-        }
-        if (!failed) out.passed += 1;
-        continue;
+        if (errs.length) found.push({ kind: 'type', level: 'error', text: compact(errs) });
+        const res = await Promise.resolve(exec(block.code, ctx.runDir, 'ts'));
+        if (!res.ok) found.push({ kind: 'exec', level: 'error', text: execText(res) });
+        return found;
       }
       const js = await Promise.resolve(
-        (opts.runCode || runCode)(block.code, ctx.runDir, blockMode(block.label, block.kind))
+        exec(block.code, ctx.runDir, blockMode(block.label, block.kind as Kind))
       );
-      if (!js.ok) {
-        // A js fence is only "actually ts" when plain JS fails, but the same snippet both
-        // typechecks and runs under strip-types. Otherwise keep the original JS exec failure.
-        const errs = checkBlockTypes(block.code, ctx.runDir, ctx.pkgFile);
-        const tsExec = !errs.length
-          ? await Promise.resolve((opts.runCode || runCode)(block.code, ctx.runDir, 'ts'))
-          : undefined;
-        if (!errs.length && tsExec?.ok) {
-          recordBlockIssue(
-            out,
-            issues,
-            'warn',
-            ctx.readmeFile,
-            block,
-            `${block.label || 'js'}->ts`,
-            'fence-mismatch'
-          );
-        } else {
-          failed = true;
-          recordBlockIssue(out, issues, 'error', ctx.readmeFile, block, execText(js), 'exec');
-        }
-      }
-      if (!failed) out.passed += 1;
-    }
+      if (js.ok) return [];
+      // A js fence is only "actually ts" when plain JS fails, but the same snippet both
+      // typechecks and runs under strip-types. Otherwise keep the original JS exec failure.
+      const errs = checkBlockTypes(block.code, ctx.runDir, ctx.pkgFile);
+      const tsExec = !errs.length
+        ? await Promise.resolve(exec(block.code, ctx.runDir, 'ts'))
+        : undefined;
+      if (!errs.length && tsExec?.ok)
+        return [{ kind: 'fence-mismatch', level: 'warn', text: `${block.label || 'js'}->ts` }];
+      return [{ kind: 'exec', level: 'error', text: execText(js) }];
+    };
+    const runnable = blocks.filter((block) => block.runnable && block.kind);
+    out.skipped += blocks.length - runnable.length;
+    const results = await withCwd(ctx.runDir, () =>
+      Promise.all(runnable.map((block) => limit(() => checkBlock(block))))
+    );
+    runnable.forEach((block, i) => {
+      for (const item of results[i])
+        recordBlockIssue(out, issues, item.level, ctx.readmeFile, block, item.text, item.kind);
+      if (!results[i].some((item) => item.level === 'error')) out.passed += 1;
+    });
     reportIssues('readme', issues, out, colorOn, 'README check found issues', 'error');
   });
 };

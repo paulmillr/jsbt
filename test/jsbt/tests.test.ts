@@ -960,4 +960,261 @@ should('test quiet reporter respects NO_COLOR', async () => {
   );
 });
 
+should('test afterEach always runs after failing tests and failing inner afterEach', async () => {
+  // BAIL=1: afterEach must still run and original test error must propagate.
+  const bailEvents: string[] = [];
+  const bailRes = await withEnv(
+    { JSBT_BAIL: '1', JSBT_QUIET: '1', JSBT_WORKERS: '1', JSBT_FILTER: undefined },
+    async () => {
+      const mod = await import(`../../src/test.ts?aftereach-bail=${nestedImportId++}`);
+      mod.describe('outer', () => {
+        mod.beforeEach(() => void bailEvents.push('outer:before'));
+        mod.afterEach(() => void bailEvents.push('outer:after'));
+        mod.describe('inner', () => {
+          mod.beforeEach(() => void bailEvents.push('inner:before'));
+          mod.afterEach(() => {
+            bailEvents.push('inner:after');
+            throw new Error('teardown error');
+          });
+          mod.should('fails', () => {
+            bailEvents.push('test');
+            throw new Error('primary test error');
+          });
+        });
+      });
+      return captureProcess(() => mod.should.run());
+    }
+  );
+  deepStrictEqual(bailRes.ok, false);
+  deepStrictEqual(bailRes.error?.message, 'primary test error');
+  deepStrictEqual(bailEvents, [
+    'outer:before',
+    'inner:before',
+    'test',
+    'inner:after',
+    'outer:after',
+  ]);
+
+  // BAIL=0: afterEach runs on failing tests and outer afterEach runs if inner afterEach throws.
+  const noBailEvents: string[] = [];
+  const noBailRes = await withEnv(
+    { JSBT_BAIL: '0', JSBT_QUIET: '1', JSBT_WORKERS: '1', JSBT_FILTER: undefined },
+    async () => {
+      const mod = await import(`../../src/test.ts?aftereach-nobail=${nestedImportId++}`);
+      mod.describe('outer', () => {
+        mod.afterEach(() => void noBailEvents.push('outer:after'));
+        mod.describe('inner', () => {
+          mod.afterEach(() => {
+            noBailEvents.push('inner:after');
+            throw new Error('inner teardown boom');
+          });
+          mod.should('fails', () => {
+            noBailEvents.push('test1');
+            throw new Error('test1 boom');
+          });
+          mod.should('passes', () => {
+            noBailEvents.push('test2');
+          });
+        });
+      });
+      return captureProcess(() => mod.should.run());
+    }
+  );
+  deepStrictEqual(noBailRes.ok, false);
+  deepStrictEqual(noBailEvents, [
+    'test1',
+    'inner:after',
+    'outer:after',
+    'test2',
+    'inner:after',
+    'outer:after',
+  ]);
+});
+
+should('test afterAll runs on BAIL=1 and child beforeAll skips after parent failure', async () => {
+  const bailEvents: string[] = [];
+  const bailRes = await withEnv(
+    { JSBT_BAIL: '1', JSBT_QUIET: '1', JSBT_WORKERS: '1', JSBT_FILTER: undefined },
+    async () => {
+      const mod = await import(`../../src/test.ts?afterall-bail=${nestedImportId++}`);
+      mod.describe('outer', () => {
+        mod.beforeAll(() => void bailEvents.push('outer:beforeAll'));
+        mod.afterAll(() => void bailEvents.push('outer:afterAll'));
+        mod.describe('inner', () => {
+          mod.beforeAll(() => {
+            bailEvents.push('inner:beforeAll');
+            throw new Error('inner beforeAll failed');
+          });
+          mod.afterAll(() => void bailEvents.push('inner:afterAll'));
+          mod.should('never', () => void bailEvents.push('never'));
+        });
+      });
+      return captureProcess(() => mod.should.run());
+    }
+  );
+  deepStrictEqual(bailRes.ok, false);
+  deepStrictEqual(bailRes.error?.message, 'inner beforeAll failed');
+  // outer:afterAll runs because outer:beforeAll succeeded; inner:afterAll does not.
+  deepStrictEqual(bailEvents, ['outer:beforeAll', 'inner:beforeAll', 'outer:afterAll']);
+
+  // BAIL=0: if outer:beforeAll fails, inner:beforeAll must NOT run on the 2nd test either.
+  const noBailEvents: string[] = [];
+  const noBailRes = await withEnv(
+    { JSBT_BAIL: '0', JSBT_QUIET: '1', JSBT_WORKERS: '1', JSBT_FILTER: undefined },
+    async () => {
+      const mod = await import(`../../src/test.ts?afterall-parent-fail=${nestedImportId++}`);
+      mod.describe('outer', () => {
+        mod.beforeAll(() => {
+          noBailEvents.push('outer:beforeAll');
+          throw new Error('outer setup failed');
+        });
+        mod.afterAll(() => void noBailEvents.push('outer:afterAll'));
+        mod.describe('inner', () => {
+          mod.beforeAll(() => void noBailEvents.push('inner:beforeAll'));
+          mod.afterAll(() => void noBailEvents.push('inner:afterAll'));
+          mod.should('a', () => void noBailEvents.push('a'));
+          mod.should('b', () => void noBailEvents.push('b'));
+        });
+      });
+      return captureProcess(() => mod.should.run());
+    }
+  );
+  deepStrictEqual(noBailRes.ok, false);
+  deepStrictEqual(noBailEvents, ['outer:beforeAll']);
+});
+
+should('test multiple hooks in one describe all run without overwriting', async () => {
+  const events: string[] = [];
+  const res = await withEnv(
+    { JSBT_BAIL: '1', JSBT_QUIET: '1', JSBT_WORKERS: '1', JSBT_FILTER: undefined },
+    async () => {
+      const mod = await import(`../../src/test.ts?multi-hooks=${nestedImportId++}`);
+      mod.describe('suite', () => {
+        mod.beforeAll(() => void events.push('ba1'));
+        mod.beforeAll(() => void events.push('ba2'));
+        mod.beforeEach(() => void events.push('be1'));
+        mod.beforeEach(() => void events.push('be2'));
+        mod.afterEach(() => void events.push('ae1'));
+        mod.afterEach(() => void events.push('ae2'));
+        mod.afterAll(() => void events.push('aa1'));
+        mod.afterAll(() => void events.push('aa2'));
+        mod.should('t1', () => void events.push('t1'));
+      });
+      return captureProcess(() => mod.should.run());
+    }
+  );
+  deepStrictEqual(res.ok, true, all(res));
+  deepStrictEqual(events, ['ba1', 'ba2', 'be1', 'be2', 't1', 'ae1', 'ae2', 'aa1', 'aa2']);
+});
+
+should('test isRunning resets after BAIL=1 failure and guards concurrent runs', async () => {
+  await withEnv(
+    { JSBT_BAIL: '1', JSBT_QUIET: '1', JSBT_WORKERS: '1', JSBT_FILTER: undefined },
+    async () => {
+      const mod = await import(`../../src/test.ts?isrunning-reset=${nestedImportId++}`);
+      mod.should('boom', () => {
+        throw new Error('first batch fail');
+      });
+      const first = await captureProcess(() => mod.should.run());
+      deepStrictEqual(first.ok, false);
+      // A second run must not fail with "already been called".
+      let ranSecond = false;
+      mod.should('ok', () => {
+        ranSecond = true;
+      });
+      const second = await captureProcess(() => mod.should.run());
+      deepStrictEqual(second.ok, true, all(second));
+      deepStrictEqual(ranSecond, true);
+
+      // Concurrent run calls must still be rejected.
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mod.should('slow', async () => {
+        await gate;
+      });
+      const pending = captureProcess(() => mod.should.run());
+      await rejects(() => mod.should.run(), /already been called/);
+      release();
+      const done = await pending;
+      deepStrictEqual(done.ok, true, all(done));
+    }
+  );
+});
+
+should('test describe restores stack on throw and rejects async callbacks', async () => {
+  const ran: string[] = [];
+  const res = await withEnv(
+    { JSBT_BAIL: '1', JSBT_QUIET: '1', JSBT_WORKERS: '1', JSBT_FILTER: undefined },
+    async () => {
+      const mod = await import(`../../src/test.ts?describe-safety=${nestedImportId++}`);
+      throws(() => {
+        mod.describe('broken-suite', () => {
+          throw new Error('registration boom');
+        });
+      }, /registration boom/);
+      throws(() => {
+        mod.describe('async-suite', (async () => {}) as unknown as () => void);
+      }, /must be synchronous/);
+      mod.should('top-level', () => {
+        ran.push('top-level');
+      });
+      return captureProcess(() => mod.should.run());
+    }
+  );
+  deepStrictEqual(res.ok, true, all(res));
+  deepStrictEqual(ran, ['top-level']);
+  deepStrictEqual(/broken-suite/.test(all(res)), false, all(res));
+});
+
+should('test it.only runs only the marked test even with shared function reference', async () => {
+  const ran: string[] = [];
+  const res = await withEnv(
+    { JSBT_BAIL: '1', JSBT_QUIET: '0', JSBT_WORKERS: '1', JSBT_FILTER: undefined, NO_COLOR: '1' },
+    async () => {
+      const mod = await import(`../../src/test.ts?only-identity=${nestedImportId++}`);
+      const shared = () => {
+        ran.push('called');
+      };
+      mod.should('first', shared);
+      mod.should.only('second', shared);
+      mod.should('third', shared);
+      return captureProcess(() => mod.should.run());
+    }
+  );
+  deepStrictEqual(res.ok, true, all(res));
+  deepStrictEqual(ran.length, 1);
+  deepStrictEqual(/second/.test(all(res)), true, all(res));
+  deepStrictEqual(/first/.test(all(res)), false, all(res));
+  deepStrictEqual(/third/.test(all(res)), false, all(res));
+});
+
+should('test parseWorkers rejects malformed values and invalid percentages', async () => {
+  for (const bad of ['4foo', '50%foo', '50%%', '-100%', '200%', '0%', '0', '2.5', 'NaN']) {
+    await rejects(() => importTestRunner({ JSBT_WORKERS: bad }), /invalid JSBT_WORKERS/, bad);
+  }
+  const full = await importTestRunner({ JSBT_WORKERS: '100%' });
+  deepStrictEqual(full.should.opts.WORKERS, Infinity);
+  const half = await importTestRunner({ JSBT_WORKERS: '50%' });
+  deepStrictEqual(half.should.opts.WORKERS, 0.5);
+
+  // Runtime NaN / fractional opts.WORKERS must not hang.
+  const nanMod = await importTestRunner({ JSBT_WORKERS: '1', JSBT_QUIET: '1' });
+  nanMod.should.opts.WORKERS = Number.NaN;
+  let ran = false;
+  nanMod.should('nan-workers', () => {
+    ran = true;
+  });
+  const nanRes = await captureProcess(() => nanMod.should.run());
+  deepStrictEqual(nanRes.ok, true, all(nanRes));
+  deepStrictEqual(ran, true);
+});
+
+should('test runWhen returns undefined cleanly when process.argv[1] is missing', async () => {
+  const shim = await runProcessShimTestModule();
+  const res = await shim.mod.should.runWhen('file:///tmp/example.test.ts');
+  deepStrictEqual(res, undefined);
+});
+
 should.runWhen(import.meta.url);

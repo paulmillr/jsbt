@@ -530,4 +530,234 @@ should('bench filters labels with FILTER', async () => {
   }
 });
 
+should(
+  'bench reservoir sampling caps samples at 64k without aliasing or losing extremes',
+  async () => {
+    const real = process.hrtime.bigint;
+    let calls = 0;
+    let iter = 0;
+    let now = 0n;
+    process.hrtime.bigint = (() => {
+      if (calls++ % 2 === 0) return now;
+      const idx = iter++;
+      // Spike on an odd index plus alternating even/odd durations to expose stride-2 aliasing
+      now += idx === 1 ? 50_000n : idx % 2 === 0 ? 1n : 100n;
+      return now;
+    }) as typeof process.hrtime.bigint;
+    const bench = await loadBench({ NO_COLOR: '1' }).finally(() => {
+      process.hrtime.bigint = real;
+    });
+    // 70_000 iterations: 35_000 * 1n + 34_999 * 100n + 50_000n = 3_584_900n
+    const result = await bench.benchmarkRaw(() => {}, 3_584_900n);
+    deepStrictEqual(result.iterations, 70_000);
+    deepStrictEqual(result.measurements.length, 2 ** 16);
+    deepStrictEqual(result.stats.min, 1n);
+    deepStrictEqual(result.stats.max, 50_000n);
+    deepStrictEqual(result.stats.p95, 100n, 'odd-index durations must not be aliased away');
+    deepStrictEqual(
+      result.stats.min <= result.stats.mean && result.stats.mean <= result.stats.max,
+      true
+    );
+  }
+);
+
+should('bench splits sync and async measurement and handles mixed callbacks', async () => {
+  const bench = await loadBenchWithDurations({ NO_COLOR: '1' }, [10_000_000n]);
+  const asyncOnce = await bench.benchmarkRaw(async () => 1, 0n);
+  deepStrictEqual(asyncOnce.iterations, 1);
+  deepStrictEqual(asyncOnce.elapsed, 10_000_000n);
+
+  const mixed = await bench.benchmarkRaw((i) => (i === 0 ? 1 : Promise.resolve(2)), 30_000_000n);
+  deepStrictEqual(mixed.iterations, 3);
+  deepStrictEqual(mixed.elapsed, 30_000_000n);
+});
+
+should('bench adaptive batching cuts timer calls on fast sync ops', async () => {
+  const bench = await loadBench({ NO_COLOR: '1' });
+  let prev = -1;
+  let monotonic = true;
+  const result = await bench.benchmarkRaw(
+    (i = 0) => {
+      if (i !== prev + 1) monotonic = false;
+      prev = i;
+      return i;
+    },
+    20_000_000n,
+    { batch: true }
+  );
+  deepStrictEqual(monotonic, true, 'iter index remains sequential across batches');
+  deepStrictEqual(
+    result.iterations > result.measurements.length,
+    true,
+    `expected batching: iterations=${result.iterations}, samples=${result.measurements.length}`
+  );
+});
+
+should('bench warmup batches clock checks for fast sync callbacks', async () => {
+  const real = process.hrtime.bigint;
+  let clockCalls = 0;
+  let now = 0n;
+  process.hrtime.bigint = (() => {
+    clockCalls++;
+    now += 1_000n; // 1 μs per check (< 50 μs threshold)
+    return now;
+  }) as typeof process.hrtime.bigint;
+  const bench = await loadBench({ NO_COLOR: '1' }).finally(() => {
+    process.hrtime.bigint = real;
+  });
+  let fnCalls = 0;
+  await bench.warmup(() => {
+    fnCalls++;
+  }, 0.1);
+  deepStrictEqual(fnCalls > clockCalls * 10, true, `fnCalls=${fnCalls}, clockCalls=${clockCalls}`);
+});
+
+should('bench benchmarkRun validates callback before warmup', async () => {
+  const bench = await loadBench({ NO_COLOR: '1' });
+  await rejects(() => bench.benchmarkRun(null as any), /callback must be a function/);
+});
+
+should('bench observeGc ignores post-stop churn and is idempotent', async () => {
+  const bench = await loadBench({ NO_COLOR: '1' });
+  const gc = await bench.observeGc();
+  const stopPromise = gc.stop();
+  // Trigger heavy allocation AFTER stop() was called (during its 100ms flush delay)
+  let sink = 0;
+  for (let i = 0; i < 100_000; i++) {
+    const arr = new Array(256).fill(i);
+    sink += arr[0];
+  }
+  const stats = await stopPromise;
+  const again = await gc.stop();
+  deepStrictEqual(sink > 0, true);
+  deepStrictEqual(stats, again, 'repeated stop() returns the same stats');
+  deepStrictEqual(stats.count, 0, 'post-stop allocations must not be counted');
+  const asyncDispose = (Symbol as { asyncDispose?: symbol }).asyncDispose;
+  if (asyncDispose) {
+    const gc2 = await bench.observeGc();
+    await (gc2 as Record<symbol, () => Promise<void>>)[asyncDispose]();
+  }
+});
+
+should('bench returns BenchStats when run and undefined when filtered', async () => {
+  const text = await loadBenchWithDurations({ FORCE_COLOR: '1', FILTER: 'hit' }, [10_000_000n]);
+  let textResult: Awaited<ReturnType<typeof text.default>>;
+  let skippedResult: Awaited<ReturnType<typeof text.default>>;
+  await capture(async () => {
+    skippedResult = await text.default('miss', () => {}, { mode: 'once' });
+    textResult = await text.default('hit', () => {}, { mode: 'once' });
+  });
+  deepStrictEqual(skippedResult, undefined);
+  deepStrictEqual(textResult?.iterations, 1);
+  deepStrictEqual(textResult?.stats.mean, 10_000_000n);
+
+  const csv = await loadBenchWithDurations({ NO_COLOR: '1' }, [10_000_000n]);
+  let csvResult: Awaited<ReturnType<typeof csv.default>>;
+  await capture(async () => {
+    csvResult = await csv.default('hit', () => {}, { mode: 'once' });
+  });
+  deepStrictEqual(csvResult?.iterations, 1);
+  deepStrictEqual(csvResult?.elapsed, 10_000_000n);
+});
+
+should('bench rejects concurrent benchmarkRun calls during warmup', async () => {
+  const bench = await loadBench({ NO_COLOR: '1' });
+  let sawWarmup = false;
+  let sawMeasure = false;
+  const p1 = bench.benchmarkRun(async () => {
+    if (bench.isBenchmarkMeasuring()) sawMeasure = true;
+    else sawWarmup = true;
+    await new Promise((r) => setTimeout(r, 5));
+  }, 40_000_000n);
+  await rejects(() => bench.benchmarkRun(() => {}, 10_000_000n), /not reentrant/);
+  await rejects(() => bench.benchmarkRaw(() => {}, 10_000_000n), /not reentrant/);
+  await p1;
+  deepStrictEqual(sawWarmup, true);
+  deepStrictEqual(sawMeasure, true);
+});
+
+should('bench getTime falls back to performance.now when process.hrtime is missing', async () => {
+  const prevHrtime = process.hrtime;
+  (process as { hrtime?: typeof process.hrtime }).hrtime = undefined;
+  const bench = await loadBench({ NO_COLOR: '1' }).finally(() => {
+    process.hrtime = prevHrtime;
+  });
+  const t0 = bench.getTime();
+  const t1 = bench.getTime();
+  deepStrictEqual(typeof t0, 'bigint');
+  deepStrictEqual(t1 >= t0, true);
+});
+
+should('bench preserves fractional rates for slow operations', async () => {
+  const slow = await loadBenchWithDurations({ FORCE_COLOR: '1' }, [1_500_000_000n]);
+  const res = await slow.benchmarkRaw(() => {}, 1_500_000_000n);
+  deepStrictEqual(res.perSec, 0n);
+  deepStrictEqual(res.perSecStr, '0.67');
+
+  const slowRate = await loadBenchWithDurations({ NO_COLOR: '1' }, [1_500_000_000n]);
+  const unitCsv = await capture(() =>
+    slowRate.default('kdf', () => {}, {
+      throughput: { amount: 1, unit: 'keys' },
+      maxRunTimeSec: 0.1,
+    })
+  );
+  deepStrictEqual(unitCsv, 'name,keys/sec,rme\nkdf,0.67,0.00\n');
+
+  const bytesCsv = await capture(() =>
+    slowRate.default('slow-bytes', () => {}, { bytes: 1, maxRunTimeSec: 0.1 })
+  );
+  deepStrictEqual(bytesCsv, 'name,b/sec,rme\nslow-bytes,0.67,0.00\n');
+});
+
+should('bench FILTER matches section/subsection names and omits empty headings', async () => {
+  const bench = await loadBenchWithDurations({ FORCE_COLOR: '1', FILTER: 'sha256' }, [10_000_000n]);
+  const output = await capture(async () => {
+    bench.section('aes');
+    bench.subsection('gcm');
+    await bench.default('1KB', () => {}, { mode: 'once' });
+    bench.section('sha256');
+    bench.subsection('small');
+    await bench.default('32B', () => {}, { mode: 'once' });
+    bench.subsection('other');
+    await bench.default('64B', () => {}, { mode: 'once' });
+  });
+  deepStrictEqual(bench.stripAnsi(output), '# sha256\n## small\n32B 10 ms\n## other\n64B 10 ms\n');
+});
+
+should('bench env/formatting/section edge cases', async () => {
+  const bench = await loadBench({ NO_COLOR: '1' });
+  deepStrictEqual(bench.formatOps(12_345, true), '12,350');
+  deepStrictEqual(bench.formatOps(12_345, false), '12350');
+
+  deepStrictEqual(bench.wantColor({ FORCE_COLOR: 'false' }, true), false);
+  deepStrictEqual(bench.wantColor({ FORCE_COLOR: 'FALSE' }, true), false);
+  deepStrictEqual(bench.wantColor({ FORCE_COLOR: '1' }, false), true);
+  deepStrictEqual(bench.envFlag('true'), true);
+  deepStrictEqual(bench.envFlag('TRUE'), true);
+  deepStrictEqual(bench.envFlag('false'), false);
+  deepStrictEqual(bench.envFlag('1'), true);
+  deepStrictEqual(bench.envFlag('0'), false);
+  deepStrictEqual(bench.stripAnsi('\x1b[1A\x1b[0J\x1b[31mhi\x1b[m'), 'hi');
+
+  deepStrictEqual(bench.formatDuration(299_400_000_000n), '299 s');
+  deepStrictEqual(bench.formatDuration(299_500_000_000n), '5 min');
+  deepStrictEqual(bench.formatDuration(300_000_000_000n), '5 min');
+
+  const csvMem = await capture(async () => bench.logMem());
+  deepStrictEqual(csvMem, '');
+  const textBench = await loadBench({ FORCE_COLOR: '1' });
+  const textMem = await capture(async () => textBench.logMem());
+  deepStrictEqual(/^RAM: /.test(textMem), true, textMem);
+
+  // section() validates eagerly and clones opts
+  throws(() => bench.section('bad', { bytes: -1 }), /positive safe integer/);
+  throws(() => bench.section('bad', { mode: 'bogus' as any }), /benchmark mode must be one of/);
+  const opts = { throughput: { amount: 10, unit: 'blocks' } };
+  const cloned = await loadBenchWithDurations({ NO_COLOR: '1' }, [10_000_000n]);
+  cloned.section('cloned', opts);
+  opts.throughput.amount = 999;
+  const out = await capture(() => cloned.default('run', () => {}, { maxRunTimeSec: 0.1 }));
+  deepStrictEqual(out, 'name,blocks/sec,rme\ncloned; run,1000,0.00\n');
+});
+
 should.runWhen(import.meta.url);

@@ -1,6 +1,6 @@
-#!/usr/bin/env -S node
 /**
-Checks TypeScript code for low-value patterns that agents often introduce.
+Scans TypeScript code for low-value patterns that agents often introduce.
+Used by tsdoc to reject placeholder `@example` code (only error-level findings fail an example).
 Rules:
   - unused-value bypasses such as `void value;` and bare `value;` are errors
   - direct value/type aliases are errors, except direct aliases of imports and generic type aliases
@@ -9,23 +9,7 @@ Rules:
   - direct pass-through wrappers are errors
   - multiline control-flow conditions or bodies need braces
  */
-import { readFileSync } from 'node:fs';
-import {
-  cliArgs,
-  createCachedSourceFile,
-  emptyResult,
-  loadTypeScriptApi,
-  makeIssue,
-  nodeStart,
-  pickTSFiles,
-  pkgTarget,
-  relName,
-  reportIssues,
-  runSelf,
-  usageText,
-  walkAst,
-  type Issue as LogIssue,
-} from './utils.ts';
+import { createCachedSourceFile, nodeStart, walkAst } from './utils.ts';
 
 type Level = 'error' | 'warning';
 export type PatternIssue = {
@@ -49,16 +33,8 @@ type TsLike = {
   createSourceFile: (file: string, text: string, target: unknown, parents?: boolean) => any;
   forEachChild: (node: any, cb: (node: any) => void) => void;
 };
-type TestApi = {
-  files: typeof pickTSFiles;
-  scanPatternText: typeof scanPatternText;
-};
-
-const usage = usageText('patterns', 'jsbt/patterns.ts');
 const GLOBAL_VALUES = new Set(['Infinity', 'NaN', 'undefined']);
 
-const loadTS = (): TsLike =>
-  loadTypeScriptApi<TsLike>('TypeScript parser API', ['createSourceFile']);
 const api = (ts: TsLike) => ts as any;
 const isKind = (ts: TsLike, node: any, name: string): boolean =>
   !!node && node.kind === ts.SyntaxKind[name];
@@ -405,44 +381,3 @@ export const scanPatternText = (ts: TsLike, file: string, text: string): Pattern
   }
   return issues.sort(byPosition);
 };
-const read = (file: string): string => readFileSync(file, 'utf8');
-export const runCli = async (
-  argv: string[],
-  opts: { color?: boolean; cwd?: string; loadTS?: (pkgFile: string) => TsLike } = {}
-): Promise<void> => {
-  const cli = cliArgs(argv, usage, opts.color);
-  if (!cli) return;
-  const { args, colorOn } = cli;
-  const target = pkgTarget(args.pkgArg, opts.cwd);
-  const ts = (opts.loadTS || loadTS)(target.pkgFile);
-  const issues: LogIssue[] = [];
-  const result = emptyResult();
-  for (const file of pickTSFiles(target.cwd)) {
-    const hits = scanPatternText(ts, file, read(file));
-    if (!hits.length) {
-      result.passed++;
-      continue;
-    }
-    for (const item of hits) {
-      if (item.level === 'warning') result.warnings++;
-      else result.failures++;
-      issues.push(
-        makeIssue(
-          item.level === 'warning' ? 'warn' : 'error',
-          relName(target.cwd, file),
-          `${item.line}:${item.col}/${item.kind}`,
-          item.issue,
-          item.kind
-        )
-      );
-    }
-  }
-  reportIssues('patterns', issues, result, colorOn, 'Patterns check found issues', 'warn');
-};
-
-export const __TEST: TestApi = {
-  files: pickTSFiles,
-  scanPatternText: scanPatternText,
-};
-
-runSelf(import.meta.url, runCli);

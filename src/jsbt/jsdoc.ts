@@ -43,6 +43,7 @@ import {
 } from './public.ts';
 import {
   compact,
+  createLimit,
   docCommentLines,
   emptyResult,
   err,
@@ -64,6 +65,7 @@ import {
   sorted,
   usageText,
   wantColor,
+  withCwd,
   withOwnRunDir,
   withRunDir,
   withTempFile,
@@ -308,39 +310,7 @@ const runCodeInCurrentCwd = async (code: string, cwd: string): Promise<ExecRes> 
     (file) => runImportFile(file, { execArgv: [] })
   );
 };
-const withCwd = async <T>(cwd: string, fn: () => Promise<T>): Promise<T> => {
-  const prev = process.cwd();
-  process.chdir(cwd);
-  try {
-    return await fn();
-  } finally {
-    process.chdir(prev);
-  }
-};
 const EXAMPLE_WORKERS = 8;
-const createLimit = (limit: number) => {
-  let active = 0;
-  const queue: (() => void)[] = [];
-  const pump = (): void => {
-    while (active < limit && queue.length) {
-      active += 1;
-      queue.shift()!();
-    }
-  };
-  return <T>(fn: () => Promise<T> | T): Promise<T> =>
-    new Promise((resolve, reject) => {
-      queue.push(() => {
-        void Promise.resolve()
-          .then(fn)
-          .then(resolve, reject)
-          .finally(() => {
-            active -= 1;
-            pump();
-          });
-      });
-      pump();
-    });
-};
 const loadProgram = (ts: TsLike, files: string[], allowJs = false) =>
   ts.createProgram(files, {
     allowJs,

@@ -1,34 +1,10 @@
 import { deepStrictEqual } from 'node:assert';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
 import * as ts from 'typescript';
 import { should } from '../../src/test.ts';
 import { __TEST as TSDOC_TEST } from '../../src/jsbt/jsdoc.ts';
-import { __TEST, runCli } from '../../src/jsbt/patterns.ts';
+import { scanPatternText } from '../../src/jsbt/patterns.ts';
 
-const TMP = resolve('test/jsbt/build/patterns');
-const capture = async (fn: () => Promise<void>) => {
-  const prevLog = console.log;
-  const prevErr = console.error;
-  let stdout = '';
-  let stderr = '';
-  console.log = (...args) => {
-    stdout += `${args.map((arg) => String(arg)).join(' ')}\n`;
-  };
-  console.error = (...args) => {
-    stderr += `${args.map((arg) => String(arg)).join(' ')}\n`;
-  };
-  try {
-    await fn();
-    return { ok: true, stderr, stdout };
-  } catch (err) {
-    return { error: (err as Error).message, ok: false, stderr, stdout };
-  } finally {
-    console.log = prevLog;
-    console.error = prevErr;
-  }
-};
-const issueShape = (items: ReturnType<typeof __TEST.scanPatternText>) =>
+const issueShape = (items: ReturnType<typeof scanPatternText>) =>
   items.map((item) => ({
     issue: item.issue,
     kind: item.kind,
@@ -46,7 +22,7 @@ function done() {
   return void fn();
 }
 `;
-  deepStrictEqual(issueShape(__TEST.scanPatternText(ts, 'fixture.ts', code)), [
+  deepStrictEqual(issueShape(scanPatternText(ts, 'fixture.ts', code)), [
     {
       issue: 'do not silence unused values with void expression statement',
       kind: 'unused',
@@ -90,7 +66,7 @@ function hashOf(value: string) {
 }
 const useful = (value: string) => trim(lower(value));
 `;
-  deepStrictEqual(issueShape(__TEST.scanPatternText(ts, 'fixture.ts', code)), [
+  deepStrictEqual(issueShape(scanPatternText(ts, 'fixture.ts', code)), [
     {
       issue: 'pointless const alias; use local directly',
       kind: 'alias',
@@ -160,7 +136,7 @@ function check(value?: string, other = 'x') {
   }
 }
 `;
-  deepStrictEqual(issueShape(__TEST.scanPatternText(ts, 'fixture.ts', code)), [
+  deepStrictEqual(issueShape(scanPatternText(ts, 'fixture.ts', code)), [
     {
       issue: 'multiline if condition or body must use braces',
       kind: 'braces',
@@ -180,21 +156,6 @@ function check(value?: string, other = 'x') {
       line: 15,
     },
   ]);
-});
-
-should('patterns CLI scans source files and skips tests', async () => {
-  rmSync(TMP, { force: true, recursive: true });
-  mkdirSync(join(TMP, 'test'), { recursive: true });
-  writeFileSync(join(TMP, 'package.json'), '{"name":"patterns-fixture","type":"module"}\n');
-  writeFileSync(join(TMP, 'index.ts'), 'export const ok = 1;\n');
-  writeFileSync(join(TMP, 'test/bad.test.ts'), 'const value = 1;\nvoid value;\n');
-  const res = await capture(() => runCli(['package.json'], { color: false, cwd: TMP }));
-  deepStrictEqual(res.ok, true);
-  deepStrictEqual(
-    /\[pass\] summary: 1 passed, 0 warnings, 0 failures, 0 skipped/.test(res.stdout),
-    true
-  );
-  deepStrictEqual(res.stderr, '');
 });
 
 should.runWhen(import.meta.url);

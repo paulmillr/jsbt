@@ -26,7 +26,6 @@ process.env.npm_config_update_notifier = 'false';
 const { runCli: runTSDoc } = await import('../../src/jsbt/jsdoc.ts');
 const { runCli: runJsbt } = await import('../../src/jsbt/index.ts');
 const { runCli: runBigInt } = await import('../../src/jsbt/bigint.ts');
-const { runCli: runComments } = await import('../../src/jsbt/comments.ts');
 const { runCli: runImportTime } = await import('../../src/jsbt/importtime.ts');
 const { runCli: runReadme } = await import('../../src/jsbt/readme.ts');
 const { runCli: runTypeImport } = await import('../../src/jsbt/typeimport.ts');
@@ -184,6 +183,9 @@ const spent = String.raw`\d+ sec`;
 const checkSummary = (items: [string, number][]) =>
   new RegExp(`${items.length} check${items.length === 1 ? '' : 's'} finished in ${spent}`);
 const okJsrPublish = async () => {};
+const failJsrPublish = async () => {
+  throw new Error('deno publish failed');
+};
 const withEnv = async <T>(key: string, value: string | undefined, fn: () => Promise<T>) => {
   const prev = process.env[key];
   if (value === undefined) delete process.env[key];
@@ -259,6 +261,15 @@ should('readme reports wrong example on multi-module fixture', async () => {
   deepStrictEqual(/README\.md:\d+\/usage/.test(all(res)), true);
   deepStrictEqual(/summary: 1 passed, 0 warnings, 1 failure, 0 skipped/.test(all(res)), true);
   deepStrictEqual(/README check found issues/.test(all(res)), true);
+});
+
+should('readme runs blocks concurrently without leaking process cwd', async () => {
+  // Overlapping per-run chdir/restore pairs used to leave cwd inside the deleted temp run dir.
+  const cwd = fixture('fail-src');
+  const prev = process.cwd();
+  const res = await run(cwd, () => runReadme(['package.json'], { color: false, cwd }));
+  deepStrictEqual(process.cwd(), prev);
+  deepStrictEqual(/summary: 1 passed, 0 warnings, 1 failure, 0 skipped/.test(all(res)), true);
 });
 
 should('tsdoc passes on root-entry fixture', async () => {
@@ -531,34 +542,6 @@ should('check rejects --gen-config combined with a check selector', async () => 
   }
 });
 
-should('comments passes on root-entry fixture', async () => {
-  const cwd = fixture('pass-root');
-  const res = await run(cwd, () => runComments(['package.json'], { color: false, cwd }));
-  deepStrictEqual(res.ok, true);
-  deepStrictEqual(/summary: 1 passed, 0 warnings, 0 failures, 0 skipped/.test(all(res)), true);
-});
-
-should('comments reports long prose and inline comments on multi-module fixture', async () => {
-  const cwd = fixture('fail-src');
-  const res = await run(cwd, () => runComments(['package.json'], { color: false, cwd }));
-  deepStrictEqual(res.ok, false);
-  deepStrictEqual(
-    /\[ERROR\] comments: 3x comment line exceeds 100 chars; reword comment \(comment\)\n  src\/alpha\.ts:\d+\/comment\n  src\/index\.ts:\d+\/comment\n  src\/note\.ts:\d+\/comment/.test(
-      all(res)
-    ),
-    true
-  );
-  deepStrictEqual(
-    /\[ERROR\] comments: src\/broken\.ts:\d+\/inline-comment line exceeds 100 chars with inline comment; move comment above the code \(inline-comment\)/.test(
-      all(res)
-    ),
-    true
-  );
-  deepStrictEqual(/src\/dupe\.ts:inline-comment/.test(all(res)), false);
-  deepStrictEqual(/summary: 1 passed, 0 warnings, 4 failures, 0 skipped/.test(all(res)), true);
-  deepStrictEqual(/Comments check found issues/.test(all(res)), true);
-});
-
 should('bigint passes on root-entry fixture', async () => {
   const cwd = fixture('pass-root');
   const res = await run(cwd, () => runBigInt(['package.json'], { color: false, cwd }));
@@ -668,9 +651,9 @@ should('check passes on root-entry fixture with default out dir', async () => {
   const cwd = fixture('pass-root');
   const res = await withEnv('JSBT_QUIET', '', () => run(cwd, () => checkJsbt([], cwd)));
   deepStrictEqual(res.ok, true, all(res));
-  deepStrictEqual(/^12 checks started \(JSBT_QUIET=0, JSBT_WORKERS=1\)/.test(plain(res)), true);
+  deepStrictEqual(/^9 checks started \(JSBT_QUIET=0, JSBT_WORKERS=1\)/.test(plain(res)), true);
   deepStrictEqual(
-    /^12 checks started \(JSBT_QUIET=0, JSBT_WORKERS=1\)\n\n☆ readme/.test(plain(res)),
+    /^9 checks started \(JSBT_QUIET=0, JSBT_WORKERS=1\)\n\n☆ readme/.test(plain(res)),
     true
   );
   deepStrictEqual(/preparing summary/.test(plain(res)), false);
@@ -680,12 +663,9 @@ should('check passes on root-entry fixture with default out dir', async () => {
       ['size', 0],
       ['tsdoc', 0],
       ['typeimport', 0],
-      ['jsr', 0],
       ['jsrpublish', 0],
-      ['comments', 0],
       ['errors', 0],
       ['bigint', 0],
-      ['bytes', 0],
       ['mutate', 0],
       ['importtime', 0],
     ]).test(all(res)),
@@ -698,7 +678,7 @@ should('check defaults JSBT_WORKERS like the test runner', async () => {
   const workers = Math.max(1, Math.min(availableParallelism(), 10));
   const res = await withEnv('JSBT_QUIET', '', () =>
     withEnv('JSBT_WORKERS', undefined, () =>
-      run(cwd, () => runJsbt(['comments'], { color: false, cwd }))
+      run(cwd, () => runJsbt(['bigint'], { color: false, cwd }))
     )
   );
   deepStrictEqual(res.ok, true, all(res));
@@ -717,7 +697,7 @@ should('check parses JSBT_WORKERS offsets and ratios like the test runner', asyn
   };
   const negative = await withEnv('JSBT_QUIET', '', () =>
     withEnv('JSBT_WORKERS', '-1', () =>
-      run(cwd, () => runJsbt(['comments'], { color: false, cwd }))
+      run(cwd, () => runJsbt(['bigint'], { color: false, cwd }))
     )
   );
   deepStrictEqual(negative.ok, true, all(negative));
@@ -730,7 +710,7 @@ should('check parses JSBT_WORKERS offsets and ratios like the test runner', asyn
 
   const ratio = await withEnv('JSBT_QUIET', '', () =>
     withEnv('JSBT_WORKERS', '0.5', () =>
-      run(cwd, () => runJsbt(['comments'], { color: false, cwd }))
+      run(cwd, () => runJsbt(['bigint'], { color: false, cwd }))
     )
   );
   deepStrictEqual(ratio.ok, true, all(ratio));
@@ -750,7 +730,7 @@ should('check reports timing stats only for selectors over ten seconds', async (
   try {
     const res = await withEnv('JSBT_QUIET', '', () =>
       withEnv('JSBT_WORKERS', '1', () =>
-        run(cwd, () => runJsbt(['comments'], { color: true, cwd, runJsrPublish: okJsrPublish }))
+        run(cwd, () => runJsbt(['bigint'], { color: true, cwd, runJsrPublish: okJsrPublish }))
       )
     );
     const out = plain(res);
@@ -763,13 +743,13 @@ should('check reports timing stats only for selectors over ten seconds', async (
     );
     deepStrictEqual(/\[INFO\] check: slow checks/.test(out), false);
     deepStrictEqual(
-      /1\x1b\[0m check finished in \d+ sec\. \x1b\[33mSlow checks: comments \(11s\)\.\x1b\[0m/.test(
+      /1\x1b\[0m check finished in \d+ sec\. \x1b\[33mSlow checks: bigint \(11s\)\.\x1b\[0m/.test(
         all(res)
       ),
       true
     );
     deepStrictEqual(
-      /1 check finished in \d+ sec\. Slow checks: comments \(11s\)\./.test(out),
+      /1 check finished in \d+ sec\. Slow checks: bigint \(11s\)\./.test(out),
       true
     );
   } finally {
@@ -787,7 +767,7 @@ should('check uses dot reporter when JSBT_QUIET is set', async () => {
   const out = plain(res);
   deepStrictEqual(res.ok, true, all(res));
   deepStrictEqual(
-    /^12 checks started \(JSBT_QUIET=1, JSBT_WORKERS=1\)\n\.{12}\n12 checks finished in \d+ sec/.test(
+    /^9 checks started \(JSBT_QUIET=1, JSBT_WORKERS=1\)\n\.{9}\n9 checks finished in \d+ sec/.test(
       out
     ),
     true
@@ -805,12 +785,10 @@ should('check shows warnings when JSBT_QUIET is set', async () => {
     )
   );
   const out = plain(res);
-  deepStrictEqual(res.ok, false, all(res));
+  deepStrictEqual(res.ok, true, all(res));
   deepStrictEqual(/\[WARN\] size: 2x unused \(size\)/.test(out), true);
   deepStrictEqual(/broken\/broken\.js:\d+\/retained \(broken\/broken\)/.test(out), true);
   deepStrictEqual(/\[WARN\] readme:/.test(out), true);
-  deepStrictEqual(/\[WARN\] comments:/.test(out), true);
-  deepStrictEqual(/\[ERROR\] jsr:/.test(out), true);
 });
 
 should('check rejects the removed package.json positional argument', async () => {
@@ -830,9 +808,6 @@ should('check accepts a second-arg selector and reports tsdoc warnings', async (
   );
   deepStrictEqual(/\[ERROR\] readme:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] size:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] jsr:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] comments:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] bytes:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] mutate:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] tests:/.test(plain(res)), false);
   deepStrictEqual(/\[(?:ERROR|WARN)\] importtime:/.test(plain(res)), false);
@@ -887,17 +862,6 @@ should('check hints at .jsbtrc.json when an example import is unavailable', asyn
   } finally {
     rmSync(root, { force: true, recursive: true });
   }
-});
-
-should('check accepts a patterns selector without defaulting to all checks', async () => {
-  const cwd = fixture('fail-src');
-  const res = await run(cwd, () => checkJsbt(['patterns'], cwd));
-  deepStrictEqual(res.ok, true, all(res));
-  deepStrictEqual(/\[ERROR\] readme:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] size:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] tsdoc:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] jsr:/.test(plain(res)), false);
-  deepStrictEqual(checkSummary([['patterns', 0]]).test(plain(res)), true);
 });
 
 should('check --ignore drops the listed selectors from the run', async () => {
@@ -988,12 +952,9 @@ should('check reports importtime warnings without failing', async () => {
       ['size', 0],
       ['tsdoc', 0],
       ['typeimport', 0],
-      ['jsr', 0],
       ['jsrpublish', 0],
-      ['comments', 0],
       ['errors', 0],
       ['bigint', 0],
-      ['bytes', 0],
       ['mutate', 0],
     ]).test(plain(res)),
     true
@@ -1016,12 +977,9 @@ should('check reports importtime errors as warnings without table', async () => 
       ['size', 0],
       ['tsdoc', 0],
       ['typeimport', 0],
-      ['jsr', 0],
       ['jsrpublish', 0],
-      ['comments', 0],
       ['errors', 0],
       ['bigint', 0],
-      ['bytes', 0],
       ['mutate', 0],
     ]).test(plain(res)),
     true
@@ -1066,9 +1024,6 @@ should('check reports bigint issues as warnings and keeps other checks green', a
   deepStrictEqual(/\[ERROR\] size:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] tsdoc:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] typeimport:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] jsr:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] comments:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] bytes:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] mutate:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] tests:/.test(plain(res)), false);
   deepStrictEqual(/\[(?:ERROR|WARN)\] importtime:/.test(plain(res)), false);
@@ -1079,11 +1034,8 @@ should('check reports bigint issues as warnings and keeps other checks green', a
       ['size', 0],
       ['tsdoc', 0],
       ['typeimport', 0],
-      ['jsr', 0],
       ['jsrpublish', 0],
-      ['comments', 0],
       ['errors', 0],
-      ['bytes', 0],
       ['mutate', 0],
       ['importtime', 0],
     ]).test(plain(res)),
@@ -1110,10 +1062,7 @@ should('check reports typeimport issues as warnings and keeps other checks green
   deepStrictEqual(/\[ERROR\] readme:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] size:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] tsdoc:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] jsr:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] comments:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] bigint:/.test(plain(res)), false);
-  deepStrictEqual(/\[ERROR\] bytes:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] mutate:/.test(plain(res)), false);
   deepStrictEqual(/\[ERROR\] tests:/.test(plain(res)), false);
   deepStrictEqual(/\[(?:ERROR|WARN)\] importtime:/.test(plain(res)), false);
@@ -1123,12 +1072,9 @@ should('check reports typeimport issues as warnings and keeps other checks green
       ['readme', 0],
       ['size', 0],
       ['tsdoc', 0],
-      ['jsr', 0],
       ['jsrpublish', 0],
-      ['comments', 0],
       ['errors', 0],
       ['bigint', 0],
-      ['bytes', 0],
       ['mutate', 0],
       ['importtime', 0],
     ]).test(plain(res)),
@@ -1138,7 +1084,9 @@ should('check reports typeimport issues as warnings and keeps other checks green
 
 should('check runs all checks before failing', async () => {
   const cwd = fixture('fail-src');
-  const res = await withEnv('JSBT_QUIET', '', () => run(cwd, () => checkJsbt([], cwd)));
+  const res = await withEnv('JSBT_QUIET', '', () =>
+    run(cwd, () => checkJsbt([], cwd, { runJsrPublish: failJsrPublish }))
+  );
   deepStrictEqual(res.ok, false);
   deepStrictEqual(
     /\[WARN\] readme: README\.md:12\/usage Argument of type 'string' is not assignable to parameter of type 'number'\. \(type\)/.test(
@@ -1156,46 +1104,18 @@ should('check runs all checks before failing', async () => {
     /\[WARN\] tsdoc: broken\.d\.mts:1\/broken missing JSDoc \(docs\)/.test(plain(res)),
     true
   );
-  deepStrictEqual(
-    /\[ERROR\] jsr: missing jsr export mapping \(jsr-export\)\n  jsr\.json:exports \.\/broken\.js -> \.\/src\/broken\.ts/.test(
-      plain(res)
-    ),
-    true
-  );
-  deepStrictEqual(
-    /\[WARN\] comments: 3x comment line exceeds 100 chars; reword comment \(comment\)\n  src\/alpha\.ts:\d+\/comment\n  src\/index\.ts:\d+\/comment\n  src\/note\.ts:\d+\/comment/.test(
-      plain(res)
-    ),
-    true
-  );
   deepStrictEqual(/\[ERROR\] bigint:/.test(plain(res)), false);
-  deepStrictEqual(
-    /\[WARN\] comments: src\/broken\.ts:\d+\/inline-comment line exceeds 100 chars with inline comment; move comment above the code \(inline-comment\)/.test(
-      plain(res)
-    ),
-    true
-  );
-  deepStrictEqual(
-    /\[WARN\] comments: src\/alpha\.ts:\d+\/comment comment line exceeds 100 chars; reword comment \(comment\)/.test(
-      plain(res)
-    ),
-    false
-  );
-  deepStrictEqual(/src\/dupe\.ts:\d+\/inline-comment/.test(plain(res)), false);
   deepStrictEqual(/module\s+│export/.test(plain(res)), false);
   deepStrictEqual(/summary:/.test(plain(res)), false);
   deepStrictEqual(
     checkSummary([
       ['tsdoc', 4],
-      ['comments', 4],
       ['size', 2],
       ['readme', 1],
-      ['jsr', 1],
       ['typeimport', 0],
       ['jsrpublish', 0],
       ['errors', 0],
       ['bigint', 0],
-      ['bytes', 0],
       ['mutate', 0],
       ['importtime', 0],
     ]).test(plain(res)),
@@ -1208,7 +1128,7 @@ should('check keeps detailed issues when color is enabled', async () => {
   const res = await withEnv('JSBT_QUIET', '', () =>
     run(cwd, () => runJsbt([], { color: true, cwd, runJsrPublish: okJsrPublish }))
   );
-  deepStrictEqual(res.ok, false);
+  deepStrictEqual(res.ok, true);
   deepStrictEqual(/\[\x1b\[33mWARN\x1b\[0m\] readme:/.test(all(res)), true);
   deepStrictEqual(/\[WARN\] readme: README\.md:12\/usage/.test(plain(res)), true);
   deepStrictEqual(
@@ -1221,14 +1141,7 @@ should('check keeps detailed issues when color is enabled', async () => {
     /\[WARN\] tsdoc: broken\.d\.mts:1\/broken missing JSDoc \(docs\)/.test(plain(res)),
     true
   );
-  deepStrictEqual(
-    /\[WARN\] comments: 3x comment line exceeds 100 chars; reword comment \(comment\)\n  src\/alpha\.ts:\d+\/comment\n  src\/index\.ts:\d+\/comment\n  src\/note\.ts:\d+\/comment/.test(
-      plain(res)
-    ),
-    true
-  );
-  deepStrictEqual(/src\/dupe\.ts:\d+\/inline-comment/.test(plain(res)), false);
-  deepStrictEqual(/\x1b\[32m12\x1b\[0m checks finished in \d+ sec/.test(all(res)), true);
+  deepStrictEqual(/\x1b\[32m9\x1b\[0m checks finished in \d+ sec/.test(all(res)), true);
 });
 
 should('FORCE_COLOR overrides NO_COLOR', () => {

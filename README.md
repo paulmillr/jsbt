@@ -94,7 +94,6 @@ await bench('blocks', () => processBlock(), { throughput: { amount: 16, unit: 'b
 
 Options:
 
-- `bytes`: bytes processed by one benchmark iteration; output is `b/sec`, `kib/sec`, `mib/sec`,
   or `gib/sec`.
 - `throughput`: custom units processed by one iteration, for example `{ amount: 16, unit: 'blocks' }`.
 - `maxRunTimeSec`: per-benchmark runtime, from `0.1` to `60` seconds; defaults to `0.4`.
@@ -269,14 +268,10 @@ package first.
 ```
 jsbt-check
 jsbt-check bigint
-jsbt-check bytes
-jsbt-check comments
 jsbt-check errors
 jsbt-check importtime
-jsbt-check jsr
 jsbt-check jsrpublish
 jsbt-check mutate
-jsbt-check patterns
 jsbt-check readme
 jsbt-check size
 jsbt-check tsdoc
@@ -301,14 +296,10 @@ With `"check": "jsbt-check"` in `package.json` scripts, selectors can be run thr
 
 ```
 npm run check bigint
-npm run check bytes
-npm run check comments
 npm run check errors
 npm run check importtime
-npm run check jsr
 npm run check jsrpublish
 npm run check mutate
-npm run check patterns
 npm run check readme
 npm run check size
 npm run check tsdoc
@@ -318,14 +309,10 @@ npm run check typeimport
 Selector summary for `jsbt-check <selector>`:
 
 - `bigint`: find BigInt compatibility hazards in public runtime files.
-- `bytes`: inspect byte/typed-array API surface and TypeScript-version compatibility.
-- `comments`: enforce comments and release-facing source annotations.
 - `errors`: verify documented thrown errors against runtime probes.
 - `importtime`: measure public entry import time and flag slow imports.
-- `jsr`: validate JSR package metadata, exports, imports, and publish graph.
 - `jsrpublish`: run stricter JSR publish-readiness checks.
 - `mutate`: detect mutation hazards in public runtime behavior.
-- `patterns`: report source patterns that are risky for published packages.
 - `readme`: type-check and run runnable README examples.
 - `size`: audit release bundles for retained unused code and enforce `sizeLimits` budgets.
 - `tsdoc`: audit public declaration docs and examples.
@@ -363,27 +350,34 @@ Secure GitHub CI configs for testing & publishing JS packages.
 
 The files reside in `.github/workflows`:
 
-- `test.yml`: reusable/manual test workflow for Node 22, 24, 26, Bun, and Deno. It runs
-  `npm run build --if-present`, `npm test`, optional `test:tsc` on Node 26, optional `test:bun`,
-  and optional `test:deno`. Inputs: `submodules` and `runs-on`.
-- `test-matrix.yml`: reusable/manual Node matrix across Node 22, 24, 26 on `ubuntu-24.04-arm`,
-  `macos-latest`, and `windows-latest`.
-- `test-custom.yml`: reusable Node 26 workflow for one custom npm task, defaulting to `test:slow`.
-- `release.yml`: release/reusable/manual publisher for NPM, and JSR when `jsr.json` exists. It
-  uses OIDC Trusted Publishing, disables package-manager cache, runs `npm ci`, builds when present,
-  verifies package/tag versions, dry-runs NPM publish, validates JSR version, and publishes through
-  `npm stage publish --access public`.
+- `test.yml`: reusable/manual (`workflow_call` / `workflow_dispatch`) test workflow for Node 22,
+  24, 26, Bun 1.4, and Deno LTS. Runs `npm ci --ignore-scripts`, `npm run build --if-present`,
+  `npm test`, `npm run test:check --if-present` (once on Node 26), optional `test:tsc` on Node 26
+  (or derives compiled tests from `test/tsconfig.json`), and optional `test:bun` / `test:deno`
+  (or derives the entrypoint from a single-file `node <file>` `test` script). Inputs:
+  `submodules` (default `true`), `runs-on` (default `ubuntu-26.04-arm`), `os` (JSON array,
+  default `'["ubuntu-26.04-arm"]'`), and `node-only` (default `false`; skip `node_tsc`, `bun`,
+  and `deno` when using a full OS matrix).
+- `test-custom.yml`: reusable (`workflow_call`) Node 26 workflow for one custom npm script.
+  Inputs: `npm-task` (required), `runs-on` (default `ubuntu-26.04`), and `submodules` (default
+  `true`).
+- `release.yml`: release/reusable (`release: [published]` / `workflow_call`) publisher for NPM,
+  and JSR when `jsr.json` exists. Splits build/validation (`contents: read`) from publishing
+  (`id-token: write`, OIDC Trusted Publishing), disables package-manager cache, runs
+  `npm ci --ignore-scripts`, builds when present, verifies package/tag/JSR versions, checks the
+  NPM registry to ensure the version is unpublished, runs NPM and JSR dry-runs, stages to NPM via
+  `npm stage publish --access public`, and publishes to JSR.
 
-You can copy them, or depend on them directly:
+You can copy them, or depend on them directly (pin to a full commit SHA rather than a mutable tag):
 
 ```yaml
-name: jsbt 0.5.2
+name: jsbt 0.7.2
 on:
   push:
   pull_request:
 jobs:
   test:
-    uses: paulmillr/jsbt/.github/workflows/test.yml@0.5.2
+    uses: paulmillr/jsbt/.github/workflows/test.yml@84f47b72e990ae11999fbe06c3efa449e943de60 # 0.7.2
 ```
 
 For releases, configure NPM Trusted Publishing for the package first:
@@ -392,10 +386,10 @@ For releases, configure NPM Trusted Publishing for the package first:
 name: Publish release
 on:
   release:
-    types: [created]
+    types: [published]
 jobs:
   publish:
-    uses: paulmillr/jsbt/.github/workflows/release.yml@0.5.2
+    uses: paulmillr/jsbt/.github/workflows/release.yml@84f47b72e990ae11999fbe06c3efa449e943de60 # 0.7.2
     permissions:
       contents: read
       id-token: write

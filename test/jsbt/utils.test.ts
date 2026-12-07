@@ -385,11 +385,11 @@ should('resolveLocalImport builds local import candidates while caller owns acce
     }),
     undefined
   );
-  const bytes = resolve('test/jsbt/vectors/bytes/import-query.ts');
-  const files = new Set([resolve('test/jsbt/vectors/bytes/utils.ts')]);
+  const query = resolve('test/jsbt/vectors/resolve-import/import-query.ts');
+  const files = new Set([resolve('test/jsbt/vectors/resolve-import/utils.ts')]);
   deepStrictEqual(
-    resolveLocalImport(bytes, './utils.ts', { accept: (file) => files.has(file) }),
-    resolve('test/jsbt/vectors/bytes/utils.ts')
+    resolveLocalImport(query, './utils.ts', { accept: (file) => files.has(file) }),
+    resolve('test/jsbt/vectors/resolve-import/utils.ts')
   );
   deepStrictEqual(resolveLocalImport(src, 'micro-packed', { accept: () => true }), undefined);
 });

@@ -6,15 +6,11 @@
  * Usage:
  *   `jsbt-check`
  *   `jsbt-check bigint`
- *   `jsbt-check bytes`
- *   `jsbt-check comments`
  *   `jsbt-check errors`
  *   `jsbt-check importtime`
  *   `jsbt-check jsdoc`
- *   `jsbt-check jsr`
  *   `jsbt-check jsrpublish`
  *   `jsbt-check mutate`
- *   `jsbt-check patterns`
  *   `jsbt-check readme`
  *   `jsbt-check size`
  *   `jsbt-check tsdoc`
@@ -30,15 +26,11 @@ import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { checkTempDir, rmCheckTempDir } from '../fs-modify.ts';
 import { runCli as runBigInt } from './bigint.ts';
-import { runCli as runBytes } from './bytes.ts';
-import { runCli as runComments } from './comments.ts';
 import { runCli as runErrors } from './errors.ts';
 import { runCli as runImportTime } from './importtime.ts';
 import { runCli as runTSDoc } from './jsdoc.ts';
-import { runCli as runJsr } from './jsr.ts';
 import { runCli as runJsrPublish } from './jsrpublish.ts';
 import { runCli as runMutate } from './mutate.ts';
-import { runCli as runPatterns } from './patterns.ts';
 import { runCli as runReadme } from './readme.ts';
 import { runGenerateJsbtRc } from './genconfig.ts';
 import { runSizeCheck, sizeIssueLog, type SizeIssue } from './size.ts';
@@ -82,15 +74,11 @@ type Pick = { count: number; fatal: boolean; hard?: boolean; lines: string[] };
 type SharedIssue = { count: number; fatal: boolean; lines: string[] };
 // type CmdRun = (argv: string[], opts: Opts) => Promise<void>;
 type CheckHead =
-  | 'bytes'
-  | 'comments'
   | 'errors'
   | 'bigint'
   | 'importtime'
-  | 'jsr'
   | 'jsrpublish'
   | 'mutate'
-  | 'patterns'
   | 'readme'
   | 'size'
   | 'typeimport'
@@ -112,15 +100,11 @@ type CheckJob = { i: number; item: CheckRun };
 const usage = `usage:
   jsbt-check
   jsbt-check bigint
-  jsbt-check bytes
-  jsbt-check comments
   jsbt-check errors
   jsbt-check importtime
   jsbt-check jsdoc
-  jsbt-check jsr
   jsbt-check jsrpublish
   jsbt-check mutate
-  jsbt-check patterns
   jsbt-check readme
   jsbt-check size
   jsbt-check tsdoc
@@ -167,21 +151,17 @@ const QUIET_ENV = {
 const MUTATION_LOG = /^(?:delete\t|install\t|write\t)/;
 const CHECK_ALIASES = {
   bigint: 'bigint',
-  bytes: 'bytes',
-  comments: 'comments',
   errors: 'errors',
   importtime: 'importtime',
   jsdoc: 'tsdoc',
-  jsr: 'jsr',
   jsrpublish: 'jsrpublish',
   mutate: 'mutate',
-  patterns: 'patterns',
   readme: 'readme',
   size: 'size',
   typeimport: 'typeimport',
   tsdoc: 'tsdoc',
 } as const satisfies Record<string, CheckHead>;
-const HARD_ERROR_CHECKS = new Set<CheckHead>(['jsr', 'jsrpublish']);
+const HARD_ERROR_CHECKS = new Set<CheckHead>(['jsrpublish']);
 const issueLines = (text: string): { cont: string[]; line: string; plain: string }[] => {
   const out: { cont: string[]; line: string; plain: string }[] = [];
   let prev: { cont: string[]; line: string; plain: string } | undefined;
@@ -466,8 +446,6 @@ const checkArgs = (argv: string[]) => {
 };
 const checkTasks = {
   bigint: (args, opts) => runBigInt([args.pkgArg], opts),
-  bytes: (args, opts) => runBytes([args.pkgArg], opts),
-  comments: (args, opts) => runComments([args.pkgArg], opts),
   errors: (args, opts) =>
     runErrors([args.pkgArg], {
       color: opts.color,
@@ -477,7 +455,6 @@ const checkTasks = {
     }),
   importtime: (args, opts) =>
     runImportTime([args.pkgArg], { color: opts.color, cwd: opts.cwd, quiet: true }),
-  jsr: (args, opts) => runJsr([args.pkgArg], opts),
   jsrpublish: (args, opts) =>
     (opts.runJsrPublish || runJsrPublish)([args.pkgArg], {
       color: opts.color,
@@ -485,7 +462,6 @@ const checkTasks = {
       full: !!args.head,
     }),
   mutate: (args, opts) => runMutate([args.pkgArg], opts),
-  patterns: (args, opts) => runPatterns([args.pkgArg], opts),
   readme: (args, opts) =>
     runReadme([args.pkgArg], { color: opts.color, cwd: opts.cwd, runDir: opts.runDir }),
   size: (args, opts, sizeIssues) =>
@@ -620,13 +596,9 @@ const runCheck = async (argv: string[], opts: Opts = {}): Promise<void> => {
       },
       check('tsdoc', true),
       check('typeimport'),
-      check('jsr'),
       check('jsrpublish', true),
-      check('comments'),
-      check('patterns'),
       check('errors', true),
       check('bigint'),
-      check('bytes'),
       check('mutate'),
       {
         head: 'importtime',
@@ -637,9 +609,7 @@ const runCheck = async (argv: string[], opts: Opts = {}): Promise<void> => {
     ];
     const ignored = new Set<CheckHead>(args.ignore);
     const list = (
-      args.head
-        ? allChecks.filter((item) => item.head === args.head)
-        : allChecks.filter((item) => item.head !== 'patterns')
+      args.head ? allChecks.filter((item) => item.head === args.head) : allChecks
     ).filter((item) => !ignored.has(item.head));
     if (!list.length) err('--ignore leaves no checks to run');
     console.log(checkHeader(list.length, colorOn, quiet));

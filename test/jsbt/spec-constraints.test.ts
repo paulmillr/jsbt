@@ -26,15 +26,11 @@ const read = (file: string) => readFileSync(join(ROOT, file), 'utf8');
 const sorted = (items: string[]) => items.slice().sort((a, b) => a.localeCompare(b));
 const checkSelectors = [
   'bigint',
-  'bytes',
-  'comments',
   'errors',
   'importtime',
   'jsdoc',
-  'jsr',
   'jsrpublish',
   'mutate',
-  'patterns',
   'readme',
   'size',
   'tsdoc',
@@ -239,21 +235,12 @@ should('constraint: npm run check size audits without printing the size table', 
   has(res.text, /1 check finished in \d+ sec/);
 });
 
-should('constraint: npm run check patterns prints pattern findings', () => {
-  const res = runNpmCheck(['patterns']);
-  passes(res);
-  has(res.text, /\[WARN\] patterns: index\.ts:2:1\/unused/);
-  has(res.text, /do not silence unused values with void expression statement/);
-  has(res.text, /1 check finished in \d+ sec/);
-});
-
 should('constraint: npm run check tsdoc returns only the tsdoc subset', () => {
   const res = runNpmCheck(['tsdoc']);
   passes(res);
   has(res.text, /\[WARN\] tsdoc: /);
   has(res.text, /missing JSDoc/);
   lacks(res.text, /\(readme\)/);
-  lacks(res.text, /\(patterns\)/);
   has(res.text, /1 check finished in \d+ sec/);
 });
 
@@ -262,13 +249,12 @@ should('constraint: npm run check readme returns only the readme subset', () => 
   passes(res);
   has(res.text, /\[WARN\] readme: README\.md:\d+\/usage/);
   lacks(res.text, /\(tsdoc\)/);
-  lacks(res.text, /\(patterns\)/);
   has(res.text, /1 check finished in \d+ sec/);
 });
 
-should('constraint: plain npm run check suppresses standalone audit tables and patterns', () => {
+should('constraint: plain npm run check suppresses standalone audit tables', () => {
   const res = runNpmCheck();
-  fails(res);
+  passes(res);
   has(res.text, /\[WARN\] readme: /);
   has(res.text, /\[WARN\] tsdoc: /);
   has(res.text, /\[WARN\] errors: /);
@@ -276,8 +262,7 @@ should('constraint: plain npm run check suppresses standalone audit tables and p
   lacks(res.text, /module\s+│export\s+│min bundle/);
   lacks(res.text, /^wrong \S+=/m);
   lacks(res.text, /NO ERROR!/);
-  lacks(res.text, /\(patterns\)/);
-  has(res.text, /12 checks finished in \d+ sec/);
+  has(res.text, /9 checks finished in \d+ sec/);
 });
 
 should('constraint: npm run check locks output contracts for every other selector', () => {
@@ -289,18 +274,6 @@ should('constraint: npm run check locks output contracts for every other selecto
         /index\.ts:5:20\/bigint 123n -> \/\* @__PURE__ \*\/ BigInt\(123\)/,
       ],
     },
-    bytes: {
-      pass: true,
-      has: [
-        /\[WARN\] bytes: index\.ts:1\/helper add canonical bytes helper types/,
-        /wrap input type with TArg<\.\.\.>/,
-        /wrap output type with TRet<\.\.\.>/,
-      ],
-    },
-    comments: {
-      pass: true,
-      has: [/\[WARN\] comments: index\.ts:4\/comment comment line exceeds 100 chars/],
-    },
     importtime: {
       pass: true,
       has: [/\[WARN\] importtime: index\.js:import \d+\.\d+ms \(x\d+\.\d+ from baseline\)/],
@@ -309,15 +282,7 @@ should('constraint: npm run check locks output contracts for every other selecto
       pass: true,
       head: 'tsdoc',
       has: [/\[WARN\] tsdoc: /, /missing JSDoc/],
-      lacks: [/\(readme\)/, /\(patterns\)/],
-    },
-    jsr: {
-      fail: true,
-      has: [
-        /\[ERROR\] jsr: fix jsr export mapping/,
-        /jsr\.json:name name mismatch/,
-        /add required publish entry/,
-      ],
+      lacks: [/\(readme\)/],
     },
     jsrpublish: {
       has: [/\[(?:ERROR|WARN|INFO)\] jsrpublish: /],
