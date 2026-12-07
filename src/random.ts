@@ -19,7 +19,7 @@
 export interface Rng {
   /** Uniform 32-bit unsigned integer. */
   u32(): number;
-  /** Uniform integer in [min, max], inclusive. Range must fit in 2^53. */
+  /** Uniform integer in [min, max], inclusive. Bounds must be safe integers. */
   int(min: number, max: number): number;
   /** Uniform bigint in [0, span). */
   big(span: bigint): bigint;
@@ -27,6 +27,26 @@ export interface Rng {
   chance(p: number): boolean;
   /** Uniform element of a non-empty array. */
   pick<T>(items: T[]): T;
+}
+
+function assertInt(n: number, min: number, msg: string): void {
+  if (!Number.isSafeInteger(n) || n < min) throw new Error(msg);
+}
+
+function assertIntRange(min: number, max: number, msg: string): void {
+  if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min > max) throw new Error(msg);
+}
+
+const INT_RANGE_ERR = 'random.int: expected safe integers with min <= max';
+const ARRAY_RANGE_ERR = 'random.array: expected safe integers with 0 <= minLength <= maxLength';
+const DEFAULT_BIGINT = 1n << 256n;
+
+function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return (
+    v !== null &&
+    (typeof v === 'object' || typeof v === 'function') &&
+    typeof (v as { then?: unknown }).then === 'function'
+  );
 }
 
 const MASK64 = (1n << 64n) - 1n;
@@ -60,12 +80,8 @@ function createRng(seed: bigint): Rng {
     return t;
   };
   for (let i = 0; i < 12; i++) u32(); // sfc32 warm-up: escape low-entropy states
-  const int = (min: number, max: number): number => {
-    const span = max - min + 1;
-    const r = u32() * 0x200000 + (u32() >>> 11); // 53 uniform bits
-    return min + (r % span);
-  };
   const big = (span: bigint): bigint => {
+    if (span <= 0n) throw new Error('random.big: expected positive span');
     const bits = span > 1n ? (span - 1n).toString(2).length : 0;
     const mask = (1n << BigInt(bits)) - 1n;
     for (;;) {
@@ -74,6 +90,19 @@ function createRng(seed: bigint): Rng {
       v &= mask;
       if (v < span) return v;
     }
+  };
+  const int = (min: number, max: number): number => {
+    assertIntRange(min, max, INT_RANGE_ERR);
+    const span = max - min + 1;
+    if (span <= 0x100000000) {
+      if (span === 1) return min;
+      const limit = 0x100000000 - (0x100000000 % span);
+      for (;;) {
+        const r = u32();
+        if (r < limit) return min + (r % span);
+      }
+    }
+    return Number(BigInt(min) + big(BigInt(max) - BigInt(min) + 1n));
   };
   return {
     u32,
@@ -92,10 +121,6 @@ export interface Shrinkable<T> {
   shrink(): Shrinkable<T>[];
 }
 
-function leaf<T>(value: T): Shrinkable<T> {
-  return { value, shrink: () => [] };
-}
-
 // Halving steps from value toward target, simplest candidates first.
 function toward<T extends number | bigint>(value: T, target: T, half: (d: T) => T): Shrinkable<T>[];
 function toward(value: any, target: any, half: (d: any) => any): Shrinkable<any>[] {
@@ -109,31 +134,35 @@ function toward(value: any, target: any, half: (d: any) => any): Shrinkable<any>
 const halfNum = (d: number): number => Math.trunc(d / 2);
 const halfBig = (d: bigint): bigint => d / 2n;
 
-function arrayNode<T>(items: Shrinkable<T>[], minLength: number, itemShrinks = 3): Shrinkable<T[]> {
+function arrayNode<T>(items: Shrinkable<T>[], minLength: number): Shrinkable<T[]> {
   return {
-    value: items.map((i) => i.value),
+    get value() {
+      return items.map((i) => i.value);
+    },
     shrink: () => {
       const out: Shrinkable<T[]>[] = [];
       const n = items.length;
       if (n > minLength) {
-        out.push(arrayNode(items.slice(0, minLength), minLength, itemShrinks)); // minimal prefix
+        out.push(arrayNode(items.slice(0, minLength), minLength)); // minimal prefix
         const half = Math.max(minLength, Math.floor(n / 2));
-        if (half < n && half > minLength)
-          out.push(arrayNode(items.slice(0, half), minLength, itemShrinks));
-        for (let i = 0; i < n && out.length < 16; i++)
+        if (half < n - 1 && half > minLength) {
+          out.push(arrayNode(items.slice(0, half), minLength));
+          out.push(arrayNode(items.slice(n - half), minLength));
+        }
+        const dropLimit = n === minLength + 1 ? n - 1 : n;
+        for (let i = 0; i < dropLimit; i++)
           out.push(
             arrayNode(
               items.filter((_, j) => j !== i),
-              minLength,
-              itemShrinks
+              minLength
             )
           );
       }
       for (let i = 0; i < n; i++) {
-        for (const s of items[i].shrink().slice(0, itemShrinks)) {
+        for (const s of items[i].shrink()) {
           const copy = items.slice();
           copy[i] = s;
-          out.push(arrayNode(copy, minLength, itemShrinks));
+          out.push(arrayNode(copy, minLength));
         }
       }
       return out;
@@ -141,13 +170,13 @@ function arrayNode<T>(items: Shrinkable<T>[], minLength: number, itemShrinks = 3
   };
 }
 
-// A tuple is an array that never changes length; positions shrink without a per-item cap.
-function tupleNode(nodes: Shrinkable<unknown>[]): Shrinkable<unknown[]> {
-  return arrayNode(nodes, nodes.length, Infinity);
-}
-
 function mapNode<T, U>(node: Shrinkable<T>, fn: (value: T) => U): Shrinkable<U> {
-  return { value: fn(node.value), shrink: () => node.shrink().map((c) => mapNode(c, fn)) };
+  return {
+    get value() {
+      return fn(node.value);
+    },
+    shrink: () => node.shrink().map((c) => mapNode(c, fn)),
+  };
 }
 
 // ------------------------------------------------------------ arbitraries
@@ -177,7 +206,9 @@ export class Arbitrary<T> {
 
 function filterNode<T>(node: Shrinkable<T>, predicate: (value: T) => boolean): Shrinkable<T> {
   return {
-    value: node.value,
+    get value() {
+      return node.value;
+    },
     shrink: () =>
       node
         .shrink()
@@ -194,11 +225,25 @@ export interface IntOptions {
 
 // Shared int/bigint shape: 25% edge-case picks when biased, halving shrinks toward target.
 function ranged<T extends number | bigint>(
-  target: T,
-  edges: T[],
+  lo: T,
+  hi: T,
+  zero: T,
+  one: T,
   uniform: (rng: Rng) => T,
   half: (d: T) => T
-): Arbitrary<T> {
+): Arbitrary<T>;
+function ranged(
+  lo: any,
+  hi: any,
+  zero: any,
+  one: any,
+  uniform: (rng: Rng) => any,
+  half: (d: any) => any
+): Arbitrary<any> {
+  const target = lo > zero ? lo : hi < zero ? hi : zero;
+  const edges = [...new Set([target, lo, hi, lo + one, hi - one])].filter(
+    (v) => v >= lo && v <= hi
+  );
   return new Arbitrary((rng, biased) => {
     const v = biased && rng.chance(0.25) ? rng.pick(edges) : uniform(rng);
     return { value: v, shrink: () => toward(v, target, half) };
@@ -208,13 +253,8 @@ function ranged<T extends number | bigint>(
 /** Integer in [min, max]; defaults to signed 32-bit range. Shrinks toward 0. */
 export function int(options: IntOptions = {}): Arbitrary<number> {
   const { min = -0x80000000, max = 0x7fffffff } = options;
-  if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min > max)
-    throw new Error('random.int: expected safe integers with min <= max');
-  const target = min > 0 ? min : max < 0 ? max : 0;
-  const edges = [...new Set([target, min, max, min + 1, max - 1])].filter(
-    (v) => v >= min && v <= max
-  );
-  return ranged(target, edges, (rng) => rng.int(min, max), halfNum);
+  assertIntRange(min, max, INT_RANGE_ERR);
+  return ranged(min, max, 0, 1, (rng) => rng.int(min, max), halfNum);
 }
 
 /** Constraints for {@link bigint}. */
@@ -228,17 +268,11 @@ export interface BigintOptions {
  * Defaults to ±2^256. Shrinks toward 0.
  */
 export function bigint(min?: bigint | BigintOptions, max?: bigint): Arbitrary<bigint> {
-  let lo: bigint;
-  let hi: bigint;
-  if (typeof min === 'object') ({ min: lo = -(1n << 256n), max: hi = 1n << 256n } = min);
-  else {
-    lo = min ?? -(1n << 256n);
-    hi = max ?? 1n << 256n;
-  }
+  const opts = typeof min === 'object' && min !== null ? min : { min, max };
+  const lo = opts.min ?? -DEFAULT_BIGINT;
+  const hi = opts.max ?? DEFAULT_BIGINT;
   if (lo > hi) throw new Error('random.bigint: expected min <= max');
-  const target = lo > 0n ? lo : hi < 0n ? hi : 0n;
-  const edges = [...new Set([target, lo, hi, lo + 1n, hi - 1n])].filter((v) => v >= lo && v <= hi);
-  return ranged(target, edges, (rng) => lo + rng.big(hi - lo + 1n), halfBig);
+  return ranged(lo, hi, 0n, 1n, (rng) => lo + rng.big(hi - lo + 1n), halfBig);
 }
 
 /** Constraints for length-bounded arbitraries. */
@@ -250,19 +284,14 @@ export interface LengthOptions {
 /** Array of values from `item`; length in [minLength, maxLength], default [0, 10]. */
 export function array<T>(item: Arbitrary<T>, options: LengthOptions = {}): Arbitrary<T[]> {
   const { minLength = 0, maxLength = 10 } = options;
-  if (minLength < 0 || minLength > maxLength)
-    throw new Error('random.array: expected 0 <= minLength <= maxLength');
+  assertInt(minLength, 0, ARRAY_RANGE_ERR);
+  assertIntRange(minLength, maxLength, ARRAY_RANGE_ERR);
   return new Arbitrary((rng, biased) => {
     const n =
       biased && rng.chance(0.25) ? rng.pick([minLength, maxLength]) : rng.int(minLength, maxLength);
-    let items: Shrinkable<T>[];
-    if (biased && rng.chance(0.2)) {
-      // constant fill: surfaces all-zero / all-max inputs that uniform sampling never hits
-      const one = item.sample(rng, true);
-      items = Array.from({ length: n }, () => leaf(one.value));
-    } else {
-      items = Array.from({ length: n }, () => item.sample(rng, biased));
-    }
+    // constant fill: surfaces all-zero / all-max inputs that uniform sampling never hits
+    const one = biased && rng.chance(0.2) ? item.sample(rng, true) : undefined;
+    const items = Array.from({ length: n }, () => one ?? item.sample(rng, biased));
     return arrayNode(items, minLength);
   });
 }
@@ -306,10 +335,7 @@ export type ArbitraryTuple<T extends unknown[]> = { [K in keyof T]: Arbitrary<T[
 
 /** Fixed-length tuple drawing each position from its own arbitrary. */
 export function tuple<T extends unknown[]>(...items: ArbitraryTuple<T>): Arbitrary<T> {
-  return new Arbitrary((rng, biased) => {
-    const nodes = items.map((a) => a.sample(rng, biased));
-    return tupleNode(nodes) as Shrinkable<T>;
-  });
+  return new Arbitrary((rng, biased) => sampleRun(items, rng, biased) as Shrinkable<T>);
 }
 
 // ---------------------------------------------------------------- runner
@@ -364,7 +390,14 @@ const GLOBAL: Config = { numRuns: 100 };
 
 /** Merge options into the global config; returns a snapshot of the result. */
 export function config(options: Partial<Config> = {}): Config {
-  Object.assign(GLOBAL, options);
+  if (options.numRuns !== undefined) {
+    assertInt(options.numRuns, 1, 'random.config: numRuns must be a positive safe integer');
+    GLOBAL.numRuns = options.numRuns;
+  }
+  if ('seed' in options) {
+    if (options.seed !== undefined) normalizeSeed(options.seed);
+    GLOBAL.seed = options.seed;
+  }
   return { ...GLOBAL };
 }
 
@@ -404,8 +437,7 @@ export function shuffled<T>(items: readonly T[], seed: number | string): T[] {
  * keeping runs comparable across libraries and versions.
  */
 export function pseudoRandomBytes(length: number, seed: number | string = 0x9e3779b9): Uint8Array {
-  if (!Number.isSafeInteger(length) || length < 0)
-    throw new Error('pseudoRandomBytes length must be a non-negative safe integer');
+  assertInt(length, 0, 'pseudoRandomBytes length must be a non-negative safe integer');
   const rng = createRng(normalizeSeed(seed));
   const out = new Uint8Array(length);
   let x = 0;
@@ -469,11 +501,13 @@ function normalizeSeed(seed: number | string): bigint {
     if (!Number.isSafeInteger(seed)) throw new Error('seed must be a safe integer or string');
     return BigInt.asUintN(64, BigInt(seed));
   }
-  try {
-    return BigInt.asUintN(64, BigInt(seed));
-  } catch {
-    return BigInt(hashString(seed));
+  if (typeof seed !== 'string') throw new Error('seed must be a safe integer or string');
+  if (seed !== '' && seed.trim() === seed) {
+    try {
+      return BigInt.asUintN(64, BigInt(seed));
+    } catch {}
   }
+  return BigInt(hashString(seed));
 }
 
 function randomSeed(): bigint {
@@ -489,8 +523,12 @@ function runSeed(seed: bigint, runIndex: number): Rng {
   return createRng(seed ^ ((BigInt(runIndex + 1) * 0xd1342543de82ef95n) & MASK64));
 }
 
+// A tuple is a fixed-length array whose positions shrink independently.
 function sampleRun(arbitraries: Arbitrary<unknown>[], rng: Rng, biased: boolean) {
-  return tupleNode(arbitraries.map((a) => a.sample(rng, biased)));
+  return arrayNode(
+    arbitraries.map((a) => a.sample(rng, biased)),
+    arbitraries.length
+  );
 }
 
 // Sample/shrink engine shared by the sync and async assert paths: yields value
@@ -541,6 +579,9 @@ export function assert(
   options: AssertOptions = {}
 ): void | Promise<void> {
   const numRuns = options.numRuns ?? GLOBAL.numRuns;
+  assertInt(numRuns, 1, 'random.assert: numRuns must be a positive safe integer');
+  if (options.path !== undefined)
+    assertInt(options.path, 0, 'random.assert: path must be a non-negative safe integer');
   const seedInput = options.seed ?? GLOBAL.seed;
   const seed = seedInput === undefined ? randomSeed() : normalizeSeed(seedInput);
   const first = options.path ?? 0;
@@ -568,8 +609,10 @@ export function assert(
     } catch (error) {
       return { ok: false, error };
     }
-    if (res !== null && typeof res === 'object' && 'then' in (res as object))
+    if (isThenable(res)) {
+      res.then(undefined, () => {});
       throw new Error('random.assert: predicate returned a promise; use asyncProperty');
+    }
     return { ok: res !== false };
   };
   let step = gen.next();

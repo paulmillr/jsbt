@@ -30,7 +30,7 @@ export type BenchStats = {
   /** Sorted sample durations in ns; a view into a shared buffer, valid until the next run. */
   measurements: Float64Array;
 };
-export type CbFn = (iter?: number) => {};
+export type CbFn = (iter?: number) => unknown;
 const maxSamples = 2 ** 26;
 const _c = String.fromCharCode(27);
 /** ANSI escape codes, shared with benchmark-compare. */
@@ -55,17 +55,28 @@ export const isCli: boolean =
   // @ts-ignore
   typeof process !== 'undefined';
 export function wantColor(env: Env = {}, tty = false): boolean {
+  const force = env.FORCE_COLOR;
+  const forceOff = force === '0' || force?.toLowerCase() === 'false';
   if (env.CLICOLOR_FORCE && env.CLICOLOR_FORCE !== '0') return true;
-  if (env.FORCE_COLOR && env.FORCE_COLOR !== '0') return true;
+  if (force && !forceOff) return true;
   if (env.NO_COLOR) return false;
-  if (env.FORCE_COLOR === '0') return false;
+  if (forceOff) return false;
   if (env.CLICOLOR === '0') return false;
   return tty;
 }
-export const envFlag = (value: string | undefined): boolean => !!Number(value);
-const colorOn =
+export const envFlag = (value: string | undefined): boolean => {
+  if (!value) return false;
+  const v = value.trim().toLowerCase();
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  return !!Number(v);
+};
+export function colorEnabled(env?: Env): boolean {
+  if (!isCli) return false;
   // @ts-ignore
-  isCli && wantColor(process.env, !!process.stderr?.isTTY || !!process.stdout?.isTTY);
+  return wantColor(env ?? process.env, !!process.stderr?.isTTY || !!process.stdout?.isTTY);
+}
+const colorOn = colorEnabled();
 const csvOn =
   // @ts-ignore
   isCli && (envFlag(process.env?.JSBT_CSV) || !colorOn);
@@ -75,7 +86,7 @@ const benchFilter =
 function paint(text: string, code: string): string {
   return colorOn ? `${code}${text}${reset}` : text;
 }
-export const stripAnsi = (str: string): string => str.replace(/\x1b\[\d+(;\d+)*m/g, '');
+export const stripAnsi = (str: string): string => str.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
 const csvCell = (val: unknown): string => {
   const cell = stripAnsi(String(val ?? ''));
   return /[",\r\n]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell;
@@ -100,6 +111,8 @@ function printOutput(...str: any) {
   console.log(...str);
 }
 export function logMem(): void {
+  // @ts-ignore
+  if (csvOn || typeof process === 'undefined' || typeof process.memoryUsage !== 'function') return;
   const mapping: Record<string, string> = {
     heapTotal: 'heap',
     heapUsed: 'used',
@@ -120,6 +133,21 @@ export type GcStats = {
   count: number;
   pauseMs: number;
 };
+let gcObserverCount = 0;
+const internalGcWindows: [number, number][] = [];
+
+function maybeGc(): void {
+  const gc = (globalThis as { gc?: () => void }).gc;
+  if (typeof gc !== 'function') return;
+  if (gcObserverCount > 0 && typeof performance !== 'undefined') {
+    const start = performance.now();
+    gc();
+    internalGcWindows.push([start, performance.now()]);
+  } else {
+    gc();
+  }
+}
+
 /**
  * Observes garbage-collection pauses (node-only). `stats` updates live; `stop()` waits
  * for buffered entries to flush, disconnects, and returns the totals.
@@ -127,31 +155,65 @@ export type GcStats = {
  */
 export async function observeGc(): Promise<{ stats: GcStats; stop: () => Promise<GcStats> }> {
   // @ts-ignore
-  const { PerformanceObserver, constants } = await import('node:perf_hooks');
-  const kinds: Record<number, 'minor' | 'major' | 'incremental' | 'weakcb'> = {
-    [constants.NODE_PERFORMANCE_GC_MINOR]: 'minor',
-    [constants.NODE_PERFORMANCE_GC_MAJOR]: 'major',
-    [constants.NODE_PERFORMANCE_GC_INCREMENTAL]: 'incremental',
-    [constants.NODE_PERFORMANCE_GC_WEAKCB]: 'weakcb',
-  };
+  const { PerformanceObserver, constants, performance } = await import('node:perf_hooks');
+  const kinds: Record<number, 'minor' | 'major' | 'incremental' | 'weakcb'> = {};
+  const kindKeys = [
+    ['NODE_PERFORMANCE_GC_MINOR', 'minor'],
+    ['NODE_PERFORMANCE_GC_MAJOR', 'major'],
+    ['NODE_PERFORMANCE_GC_INCREMENTAL', 'incremental'],
+    ['NODE_PERFORMANCE_GC_WEAKCB', 'weakcb'],
+  ] as const;
+  for (const [key, kind] of kindKeys) {
+    const code = constants?.[key];
+    if (code !== undefined) kinds[code] = kind;
+  }
+  const forcedFlag: number = constants?.NODE_PERFORMANCE_GC_FLAGS_FORCED ?? 0;
   const stats: GcStats = { minor: 0, incremental: 0, major: 0, weakcb: 0, count: 0, pauseMs: 0 };
-  const observer = new PerformanceObserver((list: any) => {
-    for (const entry of list.getEntries()) {
-      const kind = kinds[entry.detail?.kind];
+  const startedAt: number = performance.now();
+  let stoppedAt = Infinity;
+  const isInternalGc = (entry: any): boolean => {
+    if (forcedFlag && ((entry.detail?.flags ?? 0) & forcedFlag) === 0) return false;
+    for (let j = 0; j < internalGcWindows.length; j++) {
+      const [a, b] = internalGcWindows[j];
+      if (entry.startTime >= a && entry.startTime <= b) return true;
+    }
+    return false;
+  };
+  const record = (entries: any[]) => {
+    for (const entry of entries) {
+      if (entry.startTime < startedAt || entry.startTime > stoppedAt) continue;
+      if (isInternalGc(entry)) continue;
+      const kindCode = entry.detail?.kind;
+      const kind = typeof kindCode === 'number' ? kinds[kindCode] : undefined;
       if (kind) stats[kind]++;
       stats.count++;
       stats.pauseMs += entry.duration;
     }
-  });
-  observer.observe({ entryTypes: ['gc'] });
-  return {
-    stats,
-    stop: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 100)); // let buffered entries flush
-      observer.disconnect();
-      return stats;
-    },
   };
+  gcObserverCount++;
+  const observer = new PerformanceObserver((list: any) => record(list.getEntries()));
+  observer.observe({ entryTypes: ['gc'] });
+  let stopPromise: Promise<GcStats> | undefined;
+  const stop = (): Promise<GcStats> => {
+    if (stopPromise) return stopPromise;
+    stoppedAt = performance.now();
+    stopPromise = (async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100)); // let buffered entries flush
+      if (typeof observer.takeRecords === 'function') record(observer.takeRecords());
+      observer.disconnect();
+      if (--gcObserverCount === 0) internalGcWindows.length = 0;
+      return stats;
+    })();
+    return stopPromise;
+  };
+  const handle = { stats, stop };
+  const asyncDispose = (Symbol as { asyncDispose?: symbol }).asyncDispose;
+  if (asyncDispose) {
+    (handle as Record<symbol, () => Promise<void>>)[asyncDispose] = async () => {
+      await stop();
+    };
+  }
+  return handle;
 }
 // T-Distribution two-tailed critical values for 95% confidence.
 // http://www.itl.nist.gov/div898/handbook/eda/section3/eda3672.htm
@@ -164,14 +226,21 @@ const tTable = {
   '25': 2.06, '26': 2.056, '27': 2.052, '28': 2.048, '29': 2.045, '30': 2.042,
   'infinity': 1.96
 };
-const opsFormat = (opts: Intl.NumberFormatOptions) =>
-  Intl.NumberFormat('en-US', { ...opts, useGrouping: colorOn });
-const opsSignificant = opsFormat({ maximumSignificantDigits: 4 });
-const opsFraction = [0, 1, 2].map((maximumFractionDigits) => opsFormat({ maximumFractionDigits }));
+const opsSignificant: (Intl.NumberFormat | undefined)[] = [undefined, undefined];
+const opsFraction: (Intl.NumberFormat[] | undefined)[] = [undefined, undefined];
+const opsFormat = (opts: Intl.NumberFormatOptions, useGrouping: boolean) =>
+  Intl.NumberFormat('en-US', { ...opts, useGrouping });
 /** Human-readable throughput with at most four significant digits. */
-export function formatOps(value: bigint | number): string {
-  if (value >= 1000) return opsSignificant.format(value);
-  return opsFraction[value < 10 ? 2 : value < 100 ? 1 : 0].format(value);
+export function formatOps(value: bigint | number, grouped: boolean = colorOn): string {
+  const idx = grouped ? 1 : 0;
+  if (value >= 1000) {
+    opsSignificant[idx] ??= opsFormat({ maximumSignificantDigits: 4 }, grouped);
+    return opsSignificant[idx]!.format(value);
+  }
+  opsFraction[idx] ??= [0, 1, 2].map((maximumFractionDigits) =>
+    opsFormat({ maximumFractionDigits }, grouped)
+  );
+  return opsFraction[idx]![value < 10 ? 2 : value < 100 ? 1 : 0].format(value);
 }
 const displayRmeThreshold = 5;
 const byteRateUnits = [
@@ -199,8 +268,12 @@ export function formatDuration(duration: any): string {
       const formatted = durationValue(duration, unit);
       // Rounding can carry into the next unit.
       const prev = units[i - 1];
-      if (prev && prev.threshold === 1n && formatted.rounded * val >= prev.val * formatted.scale)
-        return durationValue(duration, prev).text;
+      if (prev && formatted.rounded * val >= prev.val * prev.threshold * formatted.scale) {
+        const promoted = durationValue(duration, prev);
+        return promoted.rounded >= prev.threshold * promoted.scale
+          ? promoted.text
+          : `${prev.threshold} ${prev.symbol}`;
+      }
       return formatted.text;
     }
   }
@@ -215,6 +288,12 @@ export function paintFormattedDuration(
   const separator = formatted.lastIndexOf(' ');
   return painter(formatted.slice(0, separator), code) + formatted.slice(separator);
 }
+function paintDuration(duration: bigint, code: string): string {
+  return paintFormattedDuration(formatDuration(duration), code);
+}
+function isPromise(val: unknown): val is Promise<unknown> {
+  return typeof val === 'object' && val !== null && val instanceof Promise;
+}
 function unpaintDurationUnit(formatted: string, code: string): string {
   if (!colorOn) return formatted;
   const separator = formatted.lastIndexOf(' ');
@@ -224,8 +303,16 @@ function criticalValue(df: number): number {
   // @ts-ignore
   return tTable[Math.round(df) || 1] || tTable.infinity;
 }
-// Stats over integer-ns durations. Every sample is one call's duration (far below 2^53),
-// so doubles are exact. Mutates list by sorting it.
+function formatRme(rme: number, min: bigint, max: bigint): string {
+  return paint(
+    `± ${rme.toFixed(2)}% (${unpaintDurationUnit(
+      formatDuration(min),
+      red
+    )}..${unpaintDurationUnit(formatDuration(max), red)})`,
+    red
+  );
+}
+// Stats over ns durations (far below 2^53, so doubles are exact). Mutates list by sorting it.
 export function calcStats(list: Float64Array): BenchStats['stats'] {
   list.sort();
   const samples = list.length;
@@ -233,40 +320,172 @@ export function calcStats(list: Float64Array): BenchStats['stats'] {
   for (let i = 0; i < samples; i++) sum += list[i];
   const meanNum = sum / samples;
   // nearest-rank percentiles; p50 is the upper-median for even sample counts
-  const pick = (q: number) => BigInt(list[Math.min(samples - 1, Math.floor(samples * q))]);
+  const toNs = (n: number) => BigInt(Math.round(n));
+  const pick = (q: number) => toNs(list[Math.min(samples - 1, Math.floor(samples * q))]);
   const p50 = pick(0.5);
   const p95 = pick(0.95);
-  const min = BigInt(list[0]);
-  const max = BigInt(list[samples - 1]);
-  const mean = BigInt(Math.round(meanNum));
+  const min = toNs(list[0]);
+  const max = toNs(list[samples - 1]);
+  const mean = toNs(meanNum);
   let varSum = 0;
   for (let i = 0; i < samples; i++) varSum += (list[i] - meanNum) ** 2;
   const deviation = samples < 2 ? 0 : Math.sqrt(varSum / (samples - 1));
   const sem = deviation / Math.sqrt(samples);
   const moe = sem * criticalValue(samples - 1);
   const rme = (moe / meanNum) * 100 || 0;
-  const formatted = paint(
-    `± ${rme.toFixed(2)}% (${unpaintDurationUnit(
-      formatDuration(min),
-      red
-    )}..${unpaintDurationUnit(formatDuration(max), red)})`,
-    red
-  );
+  const formatted = formatRme(rme, min, max);
   return { rme, min, max, mean, p50, p95, formatted };
 }
-// @ts-ignore
-export const getTime: () => bigint = process.hrtime.bigint;
+export const getTime: () => bigint =
+  // @ts-ignore
+  typeof process !== 'undefined' && typeof process.hrtime?.bigint === 'function'
+    ? // @ts-ignore
+      process.hrtime.bigint
+    : () => BigInt(Math.round(performance.now() * 1e6));
 const DEFAULT_MAX_RUN_TIME = (4n * SECOND) / 10n;
 let defaultMaxRunTime = DEFAULT_MAX_RUN_TIME;
-// Samples live in one module-global Float64Array, allocated on first use and reused by
-// every run: per-sample BigInt boxing and array regrowth would otherwise cause GC pauses
-// inside the measured window. Access is a streaming write (8 bytes/sample), so buffer
-// size adds no cache pressure on the benchmarked code. Once full, decimation halves
-// retention and doubles the recording stride, keeping a uniform subsample of the full
-// run window instead of cutting the run short.
-const SAMPLES_MAX = 2 ** 22;
+// Samples live in one module-global Float64Array, grown lazily up to SAMPLES_MAX (512 KiB)
+// and reused across runs: fits in L2 cache, sorts in ~2 ms, and avoids V8 external-memory
+// pressure. Once full, O(1) Algorithm R reservoir sampling maintains a uniform subsample
+// without mid-run compaction stalls or power-of-2 aliasing, while exact min/max are tracked
+// across every measured sample.
+const SAMPLES_INIT = 1024;
+const SAMPLES_MAX = 2 ** 16;
+const BATCH_TARGET_NS = 5_000;
+const BATCH_MAX = 4096;
+const WARMUP_BATCH_TARGET_NS = 50_000n;
+const INV_U32 = 1 / 0x100000000;
 let sampleBuf = new Float64Array(0);
 let benchmarkActive = false;
+let runActive = false;
+
+export type BenchmarkRawOpts = {
+  /** Batch fast sync calls per timer read to cut hrtime/BigInt/GC overhead. */
+  batch?: boolean;
+};
+
+function ensureSampleBuf(minLen: number): Float64Array {
+  if (sampleBuf.length < minLen) {
+    const next = new Float64Array(minLen);
+    if (sampleBuf.length > 0) next.set(sampleBuf);
+    sampleBuf = next;
+  }
+  return sampleBuf;
+}
+
+type MeasureState = {
+  samples: Float64Array;
+  count: number;
+  samplesSeen: number;
+  iterations: number;
+  totalNs: number;
+  minNs: number;
+  maxNs: number;
+  rng: number;
+  pendingPromise?: Promise<unknown>;
+  pendingStart?: bigint;
+};
+
+function createMeasureState(samples: Float64Array): MeasureState {
+  return {
+    samples,
+    count: 0,
+    samplesSeen: 0,
+    iterations: 0,
+    totalNs: 0,
+    minNs: Infinity,
+    maxNs: -1,
+    rng: 0x9e3779b9,
+  };
+}
+
+function resetSamples(s: MeasureState): void {
+  s.count = 0;
+  s.samplesSeen = 0;
+  s.iterations = 0;
+  s.totalNs = 0;
+  s.minNs = Infinity;
+  s.maxNs = -1;
+}
+
+function recordSample(s: MeasureState, diff: number, batch: number): void {
+  s.totalNs += diff;
+  s.iterations += batch;
+  s.samplesSeen++;
+  const perOp = batch === 1 ? diff : diff / batch;
+  if (perOp < s.minNs) s.minNs = perOp;
+  if (perOp > s.maxNs) s.maxNs = perOp;
+  if (s.count < SAMPLES_MAX) {
+    if (s.count === s.samples.length) {
+      s.samples = ensureSampleBuf(
+        Math.min(SAMPLES_MAX, Math.max(SAMPLES_INIT, s.samples.length * 2))
+      );
+    }
+    s.samples[s.count++] = perOp;
+  } else {
+    let rng = s.rng;
+    rng ^= rng << 13;
+    rng ^= rng >>> 17;
+    rng ^= rng << 5;
+    s.rng = rng;
+    const slot = Math.floor((rng >>> 0) * INV_U32 * s.samplesSeen);
+    if (slot < SAMPLES_MAX) s.samples[slot] = perOp;
+  }
+}
+
+function measureSync(callback: CbFn, maxNs: number, allowBatch: boolean, s: MeasureState): void {
+  let batchSize = 1;
+  let i = 0;
+  while (i < maxSamples) {
+    let diff: number;
+    let b = 1;
+    if (batchSize === 1) {
+      const start = getTime();
+      const val = callback(i);
+      if (isPromise(val)) {
+        s.pendingPromise = val;
+        s.pendingStart = start;
+        return;
+      }
+      diff = Number(getTime() - start);
+    } else {
+      b = Math.min(batchSize, maxSamples - i);
+      const start = getTime();
+      for (let k = 0; k < b; k++) callback(i + k);
+      diff = Number(getTime() - start);
+    }
+    i += b;
+    recordSample(s, diff, b);
+    if (s.totalNs >= maxNs) break;
+    if (
+      allowBatch &&
+      s.samplesSeen === 1 &&
+      diff < BATCH_TARGET_NS &&
+      batchSize < BATCH_MAX &&
+      s.totalNs + diff * 2 < maxNs
+    ) {
+      // Discard ramp-up sample so steady-state batches share one distribution.
+      batchSize <<= 1;
+      resetSamples(s);
+    }
+  }
+}
+
+async function measureAsync(callback: CbFn, maxNs: number, s: MeasureState): Promise<void> {
+  let i = s.iterations;
+  if (s.pendingPromise !== undefined) {
+    await s.pendingPromise;
+    recordSample(s, Number(getTime() - s.pendingStart!), 1);
+    i++;
+  }
+  while (i < maxSamples && s.totalNs < maxNs) {
+    const start = getTime();
+    const val = callback(i++);
+    if (isPromise(val)) await val;
+    recordSample(s, Number(getTime() - start), 1);
+  }
+}
+
 /**
  * True while `benchmarkRaw` measures the callback; untimed warmup calls observe `false`.
  * Lets a benched function distinguish measured calls from warmup deterministically.
@@ -274,48 +493,40 @@ let benchmarkActive = false;
 export function isBenchmarkMeasuring(): boolean {
   return benchmarkActive;
 }
-export async function benchmarkRaw(
+async function runMeasured(
   callback: CbFn,
-  maxRunTime: bigint = defaultMaxRunTime
+  maxRunTime: bigint,
+  opts?: BenchmarkRawOpts
 ): Promise<BenchStats> {
-  if (typeof callback !== 'function') throw new Error('callback must be a function');
-  // the shared sample buffer makes concurrent runs corrupt, not just meaningless
-  if (benchmarkActive) throw new Error('benchmarkRaw is not reentrant: await the previous run');
   benchmarkActive = true;
   try {
-    if (sampleBuf.length === 0) sampleBuf = new Float64Array(SAMPLES_MAX);
-    const samples = sampleBuf;
-    let count = 0; // recorded samples
-    let stride = 1; // record every stride-th measurement once decimation kicks in
-    let iterations = 0;
-    let total = 0n;
-    for (let i = 0; i < maxSamples; i++) {
-      const start = getTime();
-      const val = callback(i);
-      if (val instanceof Promise) await val;
-      const stop = getTime();
-      const diff = stop - start;
-      total += diff;
-      iterations++;
-      if ((i & (stride - 1)) === 0) {
-        if (count === SAMPLES_MAX) {
-          count >>= 1;
-          for (let j = 0; j < count; j++) samples[j] = samples[2 * j];
-          stride *= 2;
-        }
-        samples[count++] = Number(diff);
-      }
-      if (total >= maxRunTime) break;
+    const initialLen = maxRunTime <= 0n ? 1 : SAMPLES_INIT;
+    const state = createMeasureState(ensureSampleBuf(initialLen));
+    const maxNs = Number(maxRunTime);
+    const allowBatch = Boolean(opts?.batch) && maxRunTime >= 1_000_000n;
+    measureSync(callback, maxNs, allowBatch, state);
+    if (state.pendingPromise !== undefined) {
+      await measureAsync(callback, maxNs, state);
     }
-    const measurements = samples.subarray(0, count);
+    const total = BigInt(Math.round(state.totalNs));
+    const measurements = state.samples.subarray(0, state.count);
     const stats = calcStats(measurements);
+    if (state.samplesSeen > SAMPLES_MAX) {
+      const exactMin = BigInt(Math.round(state.minNs));
+      const exactMax = BigInt(Math.round(state.maxNs));
+      if (exactMin < stats.min || exactMax > stats.max) {
+        if (exactMin < stats.min) stats.min = exactMin;
+        if (exactMax > stats.max) stats.max = exactMax;
+        stats.formatted = formatRme(stats.rme, stats.min, stats.max);
+      }
+    }
     // Unlike retained percentile samples, aggregate mean includes every call even
-    // after bounded sample retention starts decimating.
-    const sampleCount = BigInt(iterations);
+    // after bounded sample retention starts reservoir sampling.
+    const sampleCount = BigInt(state.iterations);
     const mean = (total + sampleCount / 2n) / sampleCount;
     stats.mean = mean;
     const perSec = total === 0n ? 0n : (SECOND * sampleCount) / total;
-    const perSecStr = formatOps(perSec);
+    const perSecStr = formatOps(perSecond({ elapsed: total, iterations: state.iterations }, 1));
     const perItemStr = formatDuration(mean);
     return {
       stats,
@@ -323,7 +534,7 @@ export async function benchmarkRaw(
       perSec,
       perItemStr,
       elapsed: total,
-      iterations,
+      iterations: state.iterations,
       measurements,
     };
   } finally {
@@ -331,13 +542,39 @@ export async function benchmarkRaw(
   }
 }
 
+function assertCanRun(callback: CbFn): void {
+  if (typeof callback !== 'function') throw new Error('callback must be a function');
+  // the shared sample buffer makes concurrent runs corrupt, not just meaningless
+  if (benchmarkActive || runActive)
+    throw new Error('benchmarkRaw is not reentrant: await the previous run');
+}
+
+export async function benchmarkRaw(
+  callback: CbFn,
+  maxRunTime: bigint = defaultMaxRunTime,
+  opts?: BenchmarkRawOpts
+): Promise<BenchStats> {
+  assertCanRun(callback);
+  return runMeasured(callback, maxRunTime, opts);
+}
+
 /** Runs the standard untimed warmup, then measures. Warmup is one quarter of measurement time. */
 export async function benchmarkRun(
   callback: CbFn,
-  maxRunTime: bigint = defaultMaxRunTime
+  maxRunTime: bigint = defaultMaxRunTime,
+  opts?: BenchmarkRawOpts
 ): Promise<BenchStats> {
-  if (maxRunTime > 0n) await warmupRaw(callback, maxRunTime / 4n);
-  return benchmarkRaw(callback, maxRunTime);
+  assertCanRun(callback);
+  runActive = true;
+  try {
+    if (maxRunTime > 0n) {
+      await warmupRaw(callback, maxRunTime / 4n);
+      maybeGc();
+    }
+    return await runMeasured(callback, maxRunTime, opts);
+  } finally {
+    runActive = false;
+  }
 }
 
 export type BenchOpts = {
@@ -379,11 +616,39 @@ export async function warmup(fn: CbFn, maxRunTimeSec: number = 2): Promise<void>
   await warmupRaw(fn, parseMaxRunTime(maxRunTimeSec)!);
 }
 
+function warmupSync(
+  fn: CbFn,
+  maxRunTime: bigint
+): { promise: Promise<unknown>; deadline: bigint; i: number } | undefined {
+  const start = getTime();
+  const deadline = start + maxRunTime;
+  let now = getTime();
+  let batch = 1;
+  let i = 0;
+  while (now < deadline) {
+    for (let b = 0; b < batch; b++) {
+      const val = fn(i++);
+      if (isPromise(val)) return { promise: val, deadline, i };
+    }
+    const prev = now;
+    now = getTime();
+    const step = now - prev;
+    if (step < WARMUP_BATCH_TARGET_NS && batch < BATCH_MAX && now + step * 2n < deadline) {
+      batch <<= 1;
+    }
+  }
+  return undefined;
+}
+
 async function warmupRaw(fn: CbFn, maxRunTime: bigint): Promise<void> {
-  const deadline = getTime() + maxRunTime;
-  for (let i = 0; getTime() < deadline; i++) {
-    const val = fn(i);
-    if (val instanceof Promise) await val;
+  const pending = warmupSync(fn, maxRunTime);
+  if (pending === undefined) return;
+  await pending.promise;
+  let { i } = pending;
+  const { deadline } = pending;
+  while (getTime() < deadline) {
+    const val = fn(i++);
+    if (isPromise(val)) await val;
   }
 }
 
@@ -425,10 +690,14 @@ export function perSecondNumber(
   return (Number(SECOND) * result.iterations * amount) / Number(result.elapsed);
 }
 
-function perSecond(result: BenchStats, amount: number): bigint | number {
+function perSecond(
+  result: Pick<BenchStats, 'elapsed' | 'iterations'>,
+  amount: number
+): bigint | number {
   if (!Number.isSafeInteger(amount)) return perSecondNumber(result, amount);
   if (result.elapsed === 0n) return 0n;
-  return (SECOND * BigInt(result.iterations) * BigInt(amount)) / result.elapsed;
+  const exact = (SECOND * BigInt(result.iterations) * BigInt(amount)) / result.elapsed;
+  return exact < 100n ? perSecondNumber(result, amount) : exact;
 }
 
 export function roundRate(value: number): number {
@@ -444,7 +713,7 @@ function benchRateValue(
   rate: BenchRate
 ): { value: bigint | number; unit: string } {
   if (rate.type === 'unit') return { value: perSecond(result, rate.amount), unit: rate.unit };
-  const bytesPerSec = Number(perSecond(result, rate.bytes));
+  const bytesPerSec = perSecondNumber(result, rate.bytes);
   const { bytes, unit } =
     byteRateUnits.find((item) => bytesPerSec >= item.bytes) ?? byteRateUnits.at(-1)!;
   return { value: bytesPerSec / bytes, unit };
@@ -453,11 +722,30 @@ function benchRateValue(
 let lastCsvHeader = '';
 let benchSection = '';
 let benchSubsection = '';
+let pendingSection = '';
+let pendingSubsection = '';
 let sectionOpts: BenchOpts = {};
 let subsectionOpts: BenchOpts = {};
 
 function sectionLabel(label: string): string {
   return [benchSection, benchSubsection, label].filter(Boolean).join('; ');
+}
+
+function flushHeadings(): void {
+  if (csvOn) {
+    pendingSection = '';
+    pendingSubsection = '';
+    return;
+  }
+  if (pendingSection) {
+    if (printedOutput) printOutput('');
+    printOutput(paint(`# ${pendingSection}`, cyan));
+    pendingSection = '';
+  }
+  if (pendingSubsection) {
+    printOutput(paint(`## ${pendingSubsection}`, cyan));
+    pendingSubsection = '';
+  }
 }
 
 // bytes and throughput are alternatives: an override choosing one replaces the
@@ -469,10 +757,21 @@ function mergeOpts(base: BenchOpts, override: BenchOpts): BenchOpts {
   return merged;
 }
 
+function validateMode(mode: BenchMode | undefined): void {
+  if (mode !== undefined && !BENCH_MODES.includes(mode))
+    throw new Error(`benchmark mode must be one of: ${BENCH_MODES.join(', ')}`);
+}
+
 function parseSectionArgs(title: string, opts: BenchOpts): BenchOpts {
   if (typeof title !== 'string') throw new Error('section title must be a string');
   if (!opts || typeof opts !== 'object') throw new Error('section opts must be an object');
-  return opts;
+  const copy: BenchOpts = { ...opts };
+  if (copy.throughput && typeof copy.throughput === 'object')
+    copy.throughput = { ...copy.throughput };
+  validateMode(copy.mode);
+  parseMaxRunTime(copy.maxRunTimeSec);
+  parseBenchRate(copy);
+  return copy;
 }
 
 function printBenchCsv(label: string, result: BenchStats, rate?: BenchRate) {
@@ -501,17 +800,17 @@ export function section(title: string = '', opts: BenchOpts = {}): void {
   subsectionOpts = {};
   benchSection = title;
   benchSubsection = '';
-  if (title && !csvOn) {
-    if (printedOutput) printOutput('');
-    printOutput(paint(`# ${title}`, cyan));
-  }
+  pendingSection = title;
+  pendingSubsection = '';
+  if (!benchFilter) flushHeadings();
 }
 
 /** Nested group inside the current section: prints `## title`, stacks CSV prefixes and opts. */
 export function subsection(title: string = '', opts: BenchOpts = {}): void {
   subsectionOpts = parseSectionArgs(title, opts);
   benchSubsection = title;
-  if (title && !csvOn) printOutput(paint(`## ${title}`, cyan));
+  pendingSubsection = title;
+  if (!benchFilter) flushHeadings();
 }
 
 export function setMaxRunTime(val: number): void {
@@ -545,32 +844,34 @@ export async function bench(
     opts = (fnOrOpts as BenchOpts) ?? {};
   }
   if (typeof label !== 'string') throw new Error('benchmark label must be a string');
-  if (benchFilter && !label.includes(benchFilter)) return;
+  if (benchFilter && !sectionLabel(label).includes(benchFilter)) return;
   if (!opts || typeof opts !== 'object')
     throw new Error('benchmark opts must be an object, got: ' + typeof opts);
   const merged = mergeOpts(mergeOpts(sectionOpts, subsectionOpts), opts);
   const { maxRunTimeSec } = merged;
-  if (merged.mode !== undefined && !BENCH_MODES.includes(merged.mode))
-    throw new Error(`benchmark mode must be one of: ${BENCH_MODES.join(', ')}`);
+  validateMode(merged.mode);
   const mode = merged.mode === 'runOnce' ? 'once' : merged.mode;
   const rate = parseBenchRate(merged);
-  const result = await benchmarkRun(fn, mode === 'once' ? 0n : parseMaxRunTime(maxRunTimeSec));
+  flushHeadings();
+  const result = await benchmarkRun(fn, mode === 'once' ? 0n : parseMaxRunTime(maxRunTimeSec), {
+    batch: mode !== 'latency' && mode !== 'once',
+  });
   const { stats, perSecStr, perItemStr } = result;
   if (csvOn) {
     printBenchCsv(label, result, mode === 'once' || mode === 'time' ? undefined : rate);
-    return;
+    return result;
   }
   let OUTPUT = `${label} `;
   if (mode === 'once') {
     OUTPUT += paintFormattedDuration(perItemStr, blue);
   } else if (mode === 'time') {
-    OUTPUT += paintFormattedDuration(formatDuration(stats.mean), green);
+    OUTPUT += paintDuration(stats.mean, green);
     if (stats.rme >= displayRmeThreshold) OUTPUT += ` ${stats.formatted}`;
   } else if (mode === 'latency') {
     OUTPUT += [
-      `p50 ${paintFormattedDuration(formatDuration(stats.p50), blue)}`,
-      `p95 ${paintFormattedDuration(formatDuration(stats.p95), blue)}`,
-      `p100 ${paintFormattedDuration(formatDuration(stats.max), blue)}`,
+      `p50 ${paintDuration(stats.p50, blue)}`,
+      `p95 ${paintDuration(stats.p95, blue)}`,
+      `p100 ${paintDuration(stats.max, blue)}`,
     ].join(' · ');
   } else if (rate) {
     const { value, unit } = benchRateValue(result, rate);
@@ -581,7 +882,7 @@ export async function bench(
     if (stats.rme >= displayRmeThreshold) OUTPUT += ` ${stats.formatted}`;
   }
   printOutput(OUTPUT);
-  return;
+  return result;
 }
 
 export default bench;

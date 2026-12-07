@@ -11,6 +11,7 @@ import {
   ansi,
   benchmarkRun,
   buf,
+  colorEnabled,
   envFlag,
   formatDuration,
   formatOps,
@@ -20,7 +21,6 @@ import {
   printCsvRow,
   roundRate,
   stripAnsi,
-  wantColor,
 } from './benchmark.ts';
 
 const { green, gray, cyan, reset } = ansi;
@@ -85,12 +85,8 @@ export type CompareOpts = {
   crossValidate?: string[];
 };
 
-const MIB = 1024 ** 2;
 const isRecord = (val: unknown): val is Record<string, unknown> =>
   typeof val === 'object' && val !== null;
-function colorEnabled(env: Env = isCli ? process.env : {}): boolean {
-  return isCli && wantColor(env, !!process.stderr?.isTTY || !!process.stdout?.isTTY);
-}
 const paint = (text: string, code: string): string =>
   colorEnabled() ? `${code}${text}${reset}` : text;
 // compare's paint re-checks env per call, so pass it through instead of using bench's default
@@ -168,8 +164,11 @@ const parseFilter = (keywords: string | undefined): FilterTerm[] | undefined => 
     return { dim: term.slice(0, sep), parts: term.slice(sep + 1).split(',') };
   });
 };
-function filterValues(selected: string[], fields: string[], keywords: string | undefined): boolean {
-  const keys = parseFilter(keywords);
+function filterValues(
+  selected: string[],
+  fields: string[],
+  keys: FilterTerm[] | undefined
+): boolean {
   return (
     !keys ||
     keys.every(({ dim, parts }) =>
@@ -180,8 +179,7 @@ function filterValues(selected: string[], fields: string[], keywords: string | u
     )
   );
 }
-function filterMatchesValue(dim: string, value: string, keywords: string | undefined): boolean {
-  const keys = parseFilter(keywords);
+function filterMatchesValue(dim: string, value: string, keys: FilterTerm[] | undefined): boolean {
   return !!keys?.some(
     ({ dim: scope, parts }) =>
       (scope === undefined || scope === dim) &&
@@ -190,8 +188,7 @@ function filterMatchesValue(dim: string, value: string, keywords: string | undef
 }
 
 // filter comes only from the FILTER env var; env order/dryRun are defaults explicit opts override
-function matrixOpts(opts: CompareOpts): CompareOpts & { filter?: string } {
-  const env: Env = isCli ? process.env : {};
+function matrixOpts(opts: CompareOpts, env: Env): CompareOpts & { filter?: string } {
   return {
     filter: env.FILTER,
     order: env.JSBT_ORDER ? env.JSBT_ORDER.split(',') : undefined,
@@ -227,16 +224,21 @@ function selectDimensions(
   defaults: BenchObj,
   selectedDimensions: string[] | undefined
 ): string[] {
-  const selected =
+  const rest =
     selectedDimensions === undefined
-      ? [...Object.keys(dimensions), ...Object.keys(dynamic)].filter(
-          (dim) => defaults[dim] === undefined
-        )
-      : [...selectedDimensions];
-  for (const dim of [...Object.keys(dynamic), ...Object.keys(dimensions)]) {
+      ? [...Object.keys(dimensions), ...Object.keys(dynamic)]
+      : [...Object.keys(dynamic), ...Object.keys(dimensions)];
+  const selected = selectedDimensions ? [...selectedDimensions] : [];
+  for (const dim of rest) {
     if (defaults[dim] === undefined && !selected.includes(dim)) selected.push(dim);
   }
   return selected;
+}
+
+function objPairs(obj: BenchObj, omit?: string[]): string[] {
+  return Object.entries(obj)
+    .filter(([dim]) => !omit || !omit.includes(dim))
+    .map(([dim, value]) => `${dim}=${value}`);
 }
 
 function valuesFor(
@@ -263,6 +265,7 @@ function printMetadata(
   defaults: BenchObj,
   selected: string[],
   filter: string | undefined,
+  filterTerms: FilterTerm[] | undefined,
   order: string[] | undefined,
   dryRun: boolean | undefined
 ): void {
@@ -272,9 +275,7 @@ function printMetadata(
   const sfx = caseCount === 1 ? '' : 's';
   console.log(`${title} — ${paint(caseCount.toString(), green)} case${sfx} ${env}`);
   const explicit = new Set(order ?? []);
-  const fixed = Object.entries(defaults)
-    .filter(([dim]) => !selected.includes(dim))
-    .map(([dim, value]) => `${dim}=${value}`);
+  const fixed = objPairs(defaults, selected);
   const dimWidth = Math.max(
     fixed.length ? 'fixed'.length : 0,
     ...selected.map((dim) => dim.length)
@@ -282,7 +283,7 @@ function printMetadata(
   for (const dim of selected) {
     const name = paint(dim.padEnd(dimWidth), explicit.has(dim) ? cyan : gray);
     const values = valuesFor(dim, dimensions, dynamic).map((value) =>
-      filterMatchesValue(dim, value, filter) ? paint(value, cyan) : value
+      filterMatchesValue(dim, value, filterTerms) ? paint(value, cyan) : value
     );
     console.log(`  ${name}  ${values.join(', ')}`);
   }
@@ -313,9 +314,7 @@ function caseData(
   const args = Object.keys(dimensions)
     .map((dim) => dimensions[dim].get(String(obj[dim])))
     .concat(options);
-  const key = Object.entries(obj)
-    .map(([key, value]) => `${key}=${value}`)
-    .join('-');
+  const key = objPairs(obj).join('-');
   return { args, key, lib: node };
 }
 
@@ -379,7 +378,7 @@ type CaseContext = {
   libs: Record<string, unknown>;
   levels: string[];
   defaults: BenchObj;
-  filter: string | undefined;
+  filterTerms: FilterTerm[] | undefined;
   filterObj: (obj: BenchObj) => boolean;
   patchArgs?: (args: any[], obj: BenchObj) => any[];
 };
@@ -397,7 +396,7 @@ function* benchCases(ctx: CaseContext): Generator<BenchCase> {
   let pendingNewGroup = false;
   for (const { curValues, newGroup } of matrixCases(ctx.values)) {
     pendingNewGroup ||= newGroup;
-    if (!filterValues(ctx.selected, curValues, ctx.filter)) continue;
+    if (!filterValues(ctx.selected, curValues, ctx.filterTerms)) continue;
     const obj = {
       ...ctx.defaults,
       ...Object.fromEntries(curValues.map((value, i) => [ctx.selected[i], value])),
@@ -422,10 +421,7 @@ async function runCrossValidation(ctx: CaseContext, crossDims: string[]): Promis
       if (before !== undefined && !deepEquals(args[i], before))
         throw new Error(`bench-compare crossValidate: case mutates its Uint8Array input: ${key}`);
     });
-    const groupKey = Object.entries(obj)
-      .filter(([dim]) => !crossDims.includes(dim))
-      .map(([dim, value]) => `${dim}=${value}`)
-      .join('-');
+    const groupKey = objPairs(obj, crossDims).join('-');
     const prev = groups.get(groupKey);
     if (prev === undefined) groups.set(groupKey, { key, result });
     else if (!deepEquals(prev.result, result))
@@ -433,107 +429,40 @@ async function runCrossValidation(ctx: CaseContext, crossDims: string[]): Promis
   }
 }
 
-async function compare(
-  title: string,
-  libs: Record<string, unknown>,
-  opts: CompareOpts = {}
-): Promise<void> {
-  const {
-    levels = ['name'],
-    defaults = {},
-    inputs = {},
-    sizes,
-    order,
-    focus,
-    filter,
-    filterObj = () => true,
-    dryRun,
-    patchArgs,
-    bytes: bytesOpt,
-    mode: modeOpt,
-    crossValidate,
-  } = matrixOpts(opts);
-  let bytes = bytesOpt;
-  let mode = modeOpt;
-  let dimensions = normalizeDimensions(inputs);
-  if (sizes !== undefined) {
-    if (dimensions.size !== undefined)
-      throw new Error("bench-compare sizes reserves the 'size' dimension");
-    const sizeBytes = new Map(sizes.map((label) => [String(label), parseSize(label)]));
-    const sized = new Map([...sizeBytes].map(([label, size]) => [label, buf(size)]));
-    dimensions = { size: sized, ...dimensions };
-    const caseBytes = ({ obj }: CompareArgsContext) =>
-      sizeBytes.get(String(obj.size)) ?? parseSize(obj.size);
-    bytes ??= caseBytes;
-    mode ??= (ctx: CompareArgsContext) => (caseBytes(ctx) < 1024 ? 'time' : 'normal');
-  }
-  for (const dim of levels) {
-    if (dimensions[dim] !== undefined)
-      throw new Error('Dimensions is static and dynamic at same time: ' + dim);
-  }
-  const env: Env = isCli ? process.env : {};
-  const csv = envFlag(env.JSBT_CSV) || !colorEnabled(env);
-  const dynamic = collectDynamicDimensions(libs, levels);
-  const selected = selectDimensions(dimensions, dynamic, defaults, order);
-  const values = selected.map((dim) => valuesFor(dim, dimensions, dynamic));
-  const caseCtx: CaseContext = {
-    selected,
-    values,
-    dimensions,
-    libs,
-    levels,
-    defaults,
-    filter,
-    filterObj,
-    patchArgs,
-  };
-  if (crossValidate !== undefined) {
-    for (const dim of crossValidate) valuesFor(dim, dimensions, dynamic); // throws on unknown name
-    await runCrossValidation(caseCtx, crossValidate);
-  }
-  if (csv) {
-    printCsvRow(csvColumns(selected, bytes !== undefined));
-  } else {
-    // count with patchArgs disabled: it may depend on per-run precompute and must
-    // not run an extra time per case just for the header
-    let caseCount = 0;
-    for (const _ of benchCases({ ...caseCtx, patchArgs: undefined })) caseCount++;
-    printMetadata(title, caseCount, dimensions, dynamic, defaults, selected, filter, order, dryRun);
-  }
+type GroupRow = {
+  label: string;
+  mean: bigint;
+  p50: bigint;
+  p95: bigint;
+  p100: bigint;
+  rme: number;
+  rate?: number;
+  mode: CompareMode;
+  perSecStr: string;
+  perItemStr: string;
+};
 
-  // Last selected dimension varies inside a group; the dimensions above it become
-  // `# dim=value` group headers. Rows buffer per group and print sorted fastest to
-  // slowest, each compared against the fastest. On a live terminal the group block
-  // renders in place as results arrive (JSBT_LIVE=0 disables).
-  const grouped = !csv && selected.length >= 2;
-  const lastValues = values[selected.length - 1] ?? [];
-  const labelWidth = Math.max(0, ...lastValues.map((v) => v.length));
-  const focusLabel = focus === false ? undefined : lastValues[0];
+const primaryValue = (row: GroupRow): bigint => (row.mode === 'latency' ? row.p50 : row.mean);
+const compareRows = (a: GroupRow, b: GroupRow): number =>
+  a.rate !== undefined && b.rate !== undefined
+    ? b.rate - a.rate
+    : Number(primaryValue(a) - primaryValue(b));
+
+// a wrapped line would break the cursor-up math of the next rewrite, so live
+// (non-final) lines are truncated to the terminal width
+function fitLine(line: string): string {
+  const cols = process.stdout?.columns;
+  if (!cols) return line;
+  const plain = stripAnsi(line);
+  return plain.length <= cols ? line : plain.slice(0, cols - 1) + '…';
+}
+
+function createGroupPrinter(labelWidth: number, focusLabel: string | undefined, live: boolean) {
   const paintLabel = (label: string): string =>
     label === focusLabel ? `${cyan}${label}${reset}` : label;
-  const live =
-    !csv && (env.JSBT_LIVE !== undefined ? envFlag(env.JSBT_LIVE) : !!process.stdout?.isTTY);
-  type GroupRow = {
-    label: string;
-    mean: bigint;
-    p50: bigint;
-    p95: bigint;
-    p100: bigint;
-    rme: number;
-    rate?: number;
-    mode: CompareMode;
-    perSecStr: string;
-    perItemStr: string;
-  };
-  const primaryValue = (row: GroupRow): bigint => (row.mode === 'latency' ? row.p50 : row.mean);
-  const compareRows = (a: GroupRow, b: GroupRow): number =>
-    a.rate !== undefined && b.rate !== undefined
-      ? b.rate - a.rate
-      : Number(primaryValue(a) - primaryValue(b));
   const rowLine = (row: GroupRow, fastest: GroupRow): string => {
     // manual padding: ANSI codes around a focused label would break padEnd
-    const pad = ' '.repeat(labelWidth - row.label.length);
-    const lead = paintLabel(row.label) + pad;
+    const lead = paintLabel(row.label) + ' '.repeat(labelWidth - row.label.length);
     // primary metric in green, derived time dimmed, segments split by interpuncts;
     // mib/sec already implies the time, so no time segment there
     const segs =
@@ -546,7 +475,7 @@ async function compare(
               `p100 ${paintDuration(row.p100, gray)}`,
             ]
           : row.rate !== undefined
-            ? [`${green}${formatOps(row.rate)}${reset} mib/sec`]
+            ? [`${green}${formatOps(row.rate, colorEnabled())}${reset} mib/sec`]
             : [
                 `${green}${row.perSecStr}${reset} ops/sec`,
                 `${paintFormattedDuration(row.perItemStr, gray)}/op`,
@@ -565,22 +494,14 @@ async function compare(
   const rows: GroupRow[] = [];
   let livePending = false;
   const eraseBlock = (): string => (livePending ? '\x1b[1A\r\x1b[0J' : '');
-  // a wrapped line would break the cursor-up math of the next rewrite, so live
-  // (non-final) lines are truncated to the terminal width
-  const fitLine = (line: string): string => {
-    const cols = process.stdout?.columns;
-    if (!cols) return line;
-    const plain = stripAnsi(line);
-    return plain.length <= cols ? line : plain.slice(0, cols - 1) + '…';
-  };
   // one self-replacing status line while the group runs; results stay hidden
-  // until finishGroup prints the sorted block over it
-  const liveRender = (pending: string): void => {
+  // until finish prints the sorted block over it
+  const renderPending = (pending: string): void => {
     if (!live) return;
     process.stdout.write(eraseBlock() + fitLine(`${gray}… ${pending}${reset}`) + '\n');
     livePending = true;
   };
-  const finishGroup = (): void => {
+  const finish = (): void => {
     if (rows.length === 0) return;
     const sorted = rows.sort(compareRows);
     const lines = sorted.map((row) => rowLine(row, sorted[0]));
@@ -589,11 +510,105 @@ async function compare(
     rows.length = 0;
     livePending = false;
   };
+  return { paintLabel, renderPending, push: (row: GroupRow) => rows.push(row), finish };
+}
+
+async function compare(
+  title: string,
+  libs: Record<string, unknown>,
+  opts: CompareOpts = {}
+): Promise<void> {
+  const env: Env = isCli ? process.env : {};
+  const {
+    levels = ['name'],
+    defaults = {},
+    inputs = {},
+    sizes,
+    order,
+    focus,
+    filter,
+    filterObj = () => true,
+    dryRun,
+    patchArgs,
+    bytes: bytesOpt,
+    mode: modeOpt,
+    crossValidate,
+  } = matrixOpts(opts, env);
+  let bytes = bytesOpt;
+  let mode = modeOpt;
+  let dimensions = normalizeDimensions(inputs);
+  if (sizes !== undefined) {
+    if (dimensions.size !== undefined)
+      throw new Error("bench-compare sizes reserves the 'size' dimension");
+    const sizeBytes = new Map(sizes.map((label) => [String(label), parseSize(label)]));
+    const sized = new Map([...sizeBytes].map(([label, size]) => [label, buf(size)]));
+    dimensions = { size: sized, ...dimensions };
+    const caseBytes = ({ obj }: CompareArgsContext) =>
+      sizeBytes.get(String(obj.size)) ?? parseSize(obj.size);
+    bytes ??= caseBytes;
+    mode ??= (ctx: CompareArgsContext) => (caseBytes(ctx) < 1024 ? 'time' : 'normal');
+  }
+  for (const dim of levels) {
+    if (dimensions[dim] !== undefined)
+      throw new Error('Dimensions is static and dynamic at same time: ' + dim);
+  }
+  const csv = envFlag(env.JSBT_CSV) || !colorEnabled(env);
+  const dynamic = collectDynamicDimensions(libs, levels);
+  const selected = selectDimensions(dimensions, dynamic, defaults, order);
+  const values = selected.map((dim) => valuesFor(dim, dimensions, dynamic));
+  const filterTerms = parseFilter(filter);
+  const caseCtx: CaseContext = {
+    selected,
+    values,
+    dimensions,
+    libs,
+    levels,
+    defaults,
+    filterTerms,
+    filterObj,
+    patchArgs,
+  };
+  if (crossValidate !== undefined) {
+    for (const dim of crossValidate) valuesFor(dim, dimensions, dynamic); // throws on unknown name
+    await runCrossValidation(caseCtx, crossValidate);
+  }
+  if (csv) {
+    printCsvRow(csvColumns(selected, bytes !== undefined));
+  } else {
+    // count with patchArgs disabled: it may depend on per-run precompute and must
+    // not run an extra time per case just for the header
+    let caseCount = 0;
+    for (const _ of benchCases({ ...caseCtx, patchArgs: undefined })) caseCount++;
+    printMetadata(
+      title,
+      caseCount,
+      dimensions,
+      dynamic,
+      defaults,
+      selected,
+      filter,
+      filterTerms,
+      order,
+      dryRun
+    );
+  }
+
+  // Last selected dimension varies inside a group; the dimensions above it become
+  // `# dim=value` group headers. Rows buffer per group and print sorted fastest to
+  // slowest, each compared against the fastest. On a live terminal the group block
+  // renders in place as results arrive (JSBT_LIVE=0 disables).
+  const grouped = !csv && selected.length >= 2;
+  const lastValues = values[selected.length - 1] ?? [];
+  const labelWidth = Math.max(0, ...lastValues.map((v) => v.length));
+  const focusLabel = focus === false ? undefined : lastValues[0];
+  const live =
+    !csv && (env.JSBT_LIVE !== undefined ? envFlag(env.JSBT_LIVE) : !!process.stdout?.isTTY);
+  const printer = createGroupPrinter(labelWidth, focusLabel, live);
 
   let firstCase = true;
   for (const { newGroup, curValues, obj, lib, args } of benchCases(caseCtx)) {
     if (grouped && (firstCase || newGroup)) {
-      finishGroup();
+      printer.finish();
       if (!firstCase) console.log('');
       const header = curValues
         .slice(0, -1)
@@ -604,12 +619,12 @@ async function compare(
     firstCase = false;
     const label = curValues.at(-1) ?? title;
     const ctx = { obj, args };
-    if (!csv && !dryRun) liveRender(label);
+    if (!csv && !dryRun) printer.renderPending(label);
     const result = dryRun ? DRY_RESULT : await benchmarkRun(() => lib(...args));
     const { stats, perSecStr, perItemStr } = result;
     const rate =
       bytes !== undefined
-        ? roundRate(perSecondNumber(result, bytesValue(bytes, ctx) / MIB))
+        ? roundRate(perSecondNumber(result, bytesValue(bytes, ctx) / SIZE_UNITS.MB))
         : undefined;
     if (csv) {
       const row = [...curValues];
@@ -617,10 +632,10 @@ async function compare(
       row.push(stats.mean.toString(), stats.rme.toFixed(2));
       printCsvRow(row);
     } else if (dryRun) {
-      console.log(paintLabel(label));
+      console.log(printer.paintLabel(label));
     } else {
       const caseMode = modeFor(mode, ctx);
-      rows.push({
+      printer.push({
         label,
         mean: stats.mean,
         p50: stats.p50,
@@ -634,7 +649,7 @@ async function compare(
       });
     }
   }
-  finishGroup();
+  printer.finish();
 }
 
 export default compare;

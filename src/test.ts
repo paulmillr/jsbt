@@ -13,10 +13,10 @@ export interface StackItem {
   only?: boolean;
   serial?: boolean;
   path?: StackItem[];
-  beforeAll?: () => Promise<void> | void;
-  afterAll?: () => Promise<void> | void;
-  beforeEach?: () => Promise<void> | void;
-  afterEach?: () => Promise<void> | void;
+  beforeAll?: EmptyFn | EmptyFn[];
+  afterAll?: EmptyFn | EmptyFn[];
+  beforeEach?: EmptyFn | EmptyFn[];
+  afterEach?: EmptyFn | EmptyFn[];
   children: StackItem[];
 }
 
@@ -35,8 +35,8 @@ export interface Options {
 }
 
 export interface DescribeFunction {
-  (message: string, testFunctions: () => Promise<any> | any): void;
-  skip: (message: string, test: () => Promise<any> | any) => void;
+  (message: string, testFunctions: () => void): void;
+  skip: (message: string, test: () => void) => void;
 }
 export interface TestFunction {
   (message: string, test: () => Promise<any> | any): void;
@@ -120,10 +120,12 @@ const nativeNodeTest = resolveNativeNodeTest();
 let nativeTestCount = 0;
 
 function wantColor(env: Env = {}, tty = false): boolean {
+  const force = env.FORCE_COLOR;
+  const forceOff = force === '0' || force?.toLowerCase() === 'false';
   if (env.CLICOLOR_FORCE && env.CLICOLOR_FORCE !== '0') return true;
-  if (env.FORCE_COLOR && env.FORCE_COLOR !== '0') return true;
+  if (force && !forceOff) return true;
   if (env.NO_COLOR) return false;
-  if (env.FORCE_COLOR === '0') return false;
+  if (forceOff) return false;
   if (env.CLICOLOR === '0') return false;
   return tty;
 }
@@ -167,9 +169,11 @@ const webWorker: { generation: number; mainModule: string } | undefined = (() =>
 if (webWorker !== undefined && isCli && Array.isArray(proc?.argv)) {
   try {
     const url = new URL(webWorker.mainModule);
-    let path = decodeURIComponent(url.pathname);
-    if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1); // windows drive letters
-    proc!.argv[1] = path;
+    if (url.protocol === 'file:') {
+      let path = decodeURIComponent(url.pathname);
+      if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1); // windows drive letters
+      proc!.argv[1] = path;
+    }
   } catch (_) {
     // non-file entry URL: leave argv alone, runWhen still matches via webWorker.mainModule
   }
@@ -214,18 +218,21 @@ function parseWorkers(str: string | number): number {
     .toLowerCase();
   if (raw === '' || raw === 'auto') return Infinity;
   const percent = raw.endsWith('%');
-  const val = Number.parseFloat(percent ? raw.slice(0, -1) : raw) / (percent ? 100 : 1);
+  const numStr = percent ? raw.slice(0, -1) : raw;
+  const parsed = numStr !== '' && numStr.trim() === numStr ? Number(numStr) : Number.NaN;
+  const val = percent ? parsed / 100 : parsed;
   const ratio = val > 0 && val < 1;
-  const valid =
-    Number.isFinite(val) &&
-    val !== 0 &&
-    Math.abs(val) <= 256 &&
-    (ratio || val === 1 || Number.isSafeInteger(val));
+  const valid = percent
+    ? Number.isFinite(parsed) && parsed > 0 && parsed <= 100
+    : Number.isFinite(val) &&
+      val !== 0 &&
+      Math.abs(val) <= 256 &&
+      (ratio || Number.isSafeInteger(val));
   if (!valid)
     throw new Error(
       `invalid JSBT_WORKERS: ${str}; use a count, -N for cores minus N, N% of cores, or auto`
     );
-  return percent && val === 1 ? Infinity : val;
+  return percent && parsed === 100 ? Infinity : val;
 }
 
 function defaultWorkers(env: Env = {}): number {
@@ -234,8 +241,15 @@ function defaultWorkers(env: Env = {}): number {
 }
 
 function workerCount(spec: number, max: number): number {
+  if (!Number.isFinite(spec) && spec !== Infinity) return 1;
   const count =
-    spec === Infinity ? max : spec < 0 ? max + spec : spec < 1 ? Math.floor(max * spec) : spec;
+    spec === Infinity
+      ? max
+      : spec < 0
+        ? max + spec
+        : spec < 1
+          ? Math.floor(max * spec)
+          : Math.floor(spec);
   // Relative specs cap at 10: throughput flattens past ~10 workers while per-worker
   // startup cost keeps growing. Explicit counts are honored as written.
   const cap = spec === Infinity || spec < 1 ? 10 : 256;
@@ -332,20 +346,39 @@ async function runTest(info: Task, inline: boolean, stopAtError: boolean): Promi
   }
 }
 
+function formatResultLine(displayPath: string, fail = false): string {
+  return `${color(fail ? 'red' : 'green', fail ? '✕' : '✓')} ${displayPath}`;
+}
+
+function taskParts(info: Task, extra?: string): string[] {
+  const parts: string[] = [];
+  for (const parent of info.path) if (parent.message) parts.push(parent.message);
+  if (info.message) parts.push(info.message);
+  if (extra) parts.push(extra);
+  return parts;
+}
+
+function taskPath(info: Task, pathSep: string = PATH_SEP, extra?: string): string {
+  return taskParts(info, extra).join(pathSep);
+}
+
+function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return (
+    v !== null &&
+    (typeof v === 'object' || typeof v === 'function') &&
+    typeof (v as { then?: unknown }).then === 'function'
+  );
+}
+
+function toHooks(hook: EmptyFn | EmptyFn[] | undefined): EmptyFn[] {
+  if (!hook) return [];
+  return Array.isArray(hook) ? hook : [hook];
+}
+
 async function runTestInner(info: Task, inline: boolean, stopAtError: boolean): Promise<boolean> {
   if (typeof info.test !== 'function') throw new Error('internal test error: invalid info.test');
 
-  const parts: string[] = [];
-  const beforeEachFns: EmptyFn[] = [];
-  const afterEachFns: EmptyFn[] = []; // will be reversed
-  for (const parent of info.path) {
-    if (parent.message) parts.push(parent.message);
-    if (parent.beforeEach) beforeEachFns.push(parent.beforeEach);
-    if (parent.afterEach) afterEachFns.push(parent.afterEach);
-  }
-  afterEachFns.reverse();
-  if (info.message) parts.push(info.message);
-
+  const parts = taskParts(info);
   const sep = displaySep();
   const path = parts.join(PATH_SEP);
   const displayPath = parts.join(sep);
@@ -359,9 +392,7 @@ async function runTestInner(info: Task, inline: boolean, stopAtError: boolean): 
   }
 
   function formatTaskDone(fail = false, suffix = '') {
-    const symbol = color(fail ? 'red' : 'green', fail ? '✕' : '✓');
-    const full = suffix ? `${displayPath}${sep}${suffix}` : displayPath;
-    return `${symbol} ${full}`;
+    return formatResultLine(suffix ? `${displayPath}${sep}${suffix}` : displayPath, fail);
   }
 
   function logTaskDone(fail = false, suffix = '') {
@@ -377,21 +408,43 @@ async function runTestInner(info: Task, inline: boolean, stopAtError: boolean): 
     else logTaskDone(true, suffix);
   }
 
+  let passed = true;
+  let bailError: { value: unknown } | undefined;
   const runStep = async (fn: () => Promise<any> | any, suffix: string): Promise<boolean> => {
     try {
       await fn();
       return true;
     } catch (cause) {
       logErrorStack(suffix);
-      if (stopAtError) throw cause;
-      addToErrorLog(suffix ? `${path}/${suffix}` : path, cause);
+      if (stopAtError) {
+        if (!bailError) bailError = { value: cause };
+      } else {
+        addToErrorLog(suffix ? `${path}/${suffix}` : path, cause);
+      }
+      passed = false;
       return false;
     }
   };
 
-  for (const fn of beforeEachFns) if (!(await runStep(fn, 'beforeEach'))) return false;
-  if (!(await runStep(info.test, ''))) return false;
-  for (const fn of afterEachFns) if (!(await runStep(fn, 'afterEach'))) return false;
+  const entered: Task[] = [];
+  let beforeOk = true;
+  before: for (const parent of info.path) {
+    for (const fn of toHooks(parent.beforeEach)) {
+      if (!(await runStep(fn, 'beforeEach'))) {
+        beforeOk = false;
+        break before;
+      }
+    }
+    entered.push(parent);
+  }
+  if (beforeOk) await runStep(info.test, '');
+  for (let i = entered.length - 1; i >= 0; i--) {
+    for (const fn of toHooks(entered[i].afterEach)) {
+      await runStep(fn, 'afterEach');
+    }
+  }
+  if (bailError) throw bailError.value;
+  if (!passed) return false;
   logTaskDone();
   return true;
 }
@@ -399,8 +452,7 @@ async function runTestInner(info: Task, inline: boolean, stopAtError: boolean): 
 function stackTop() {
   return stack[stack.length - 1];
 }
-function stackAdd(info: { message: any; skip?: boolean }) {
-  const item = { ...info, children: [] };
+function stackAdd(item: StackItem) {
   stackTop().children.push(item);
   stack.push(item);
 }
@@ -419,24 +471,30 @@ function stackFlatten(elm: StackItem): Task[] {
   return out;
 }
 
-const describe: DescribeFunction = (message: any, fn: EmptyFn): void => {
+const describe: DescribeFunction = (message: any, fn: () => void): void => {
   if (nativeNodeTest) {
     nativeNodeTest.describe(message, fn);
     return;
   }
-  stackAdd({ message });
-  fn(); // Run function in the context of current stack path
-  stack.pop();
+  stackAdd({ message, children: [] });
+  let res: unknown;
+  try {
+    res = fn(); // Run function in the context of current stack path
+  } finally {
+    stack.pop();
+  }
+  if (isThenable(res)) {
+    res.then(undefined, () => {});
+    throw new Error('describe() callback must be synchronous');
+  }
 };
 
-function describeSkip(message: any, fn: EmptyFn): void {
+function describeSkip(message: any, fn: () => void): void {
   if (nativeNodeTest) {
     nativeNodeTest.describe.skip(message, fn);
     return;
   }
-  stackAdd({ message, skip: true });
-  // fn();
-  stack.pop();
+  stackTop().children.push({ message, skip: true, children: [] });
 }
 describe.skip = describeSkip;
 
@@ -445,8 +503,15 @@ type EachHookName = 'beforeEach' | 'afterEach';
 
 function makeHook(key: AllHookName | EachHookName, nativeName: string): (fn: EmptyFn) => void {
   return (fn: EmptyFn): void => {
-    if (nativeNodeTest) nativeNodeTest[nativeName](fn);
-    else stackTop()[key] = fn;
+    if (nativeNodeTest) {
+      nativeNodeTest[nativeName](fn);
+      return;
+    }
+    const top = stackTop();
+    const prev = top[key];
+    if (!prev) top[key] = fn;
+    else if (Array.isArray(prev)) prev.push(fn);
+    else top[key] = [prev, fn];
   };
 }
 const beforeAll: (fn: EmptyFn) => void = makeHook('beforeAll', 'before');
@@ -465,16 +530,7 @@ function register(info: StackItem) {
     else nativeNodeTest.test(info.message, info.test);
     return;
   }
-  stackAdd(info);
-  stack.pop(); // remove from stack since there are no children
-}
-
-function taskPath(info: Task, pathSep: string = PATH_SEP): string {
-  return info.path
-    .map((item) => item.message)
-    .concat(info.message)
-    .filter((item) => item)
-    .join(pathSep);
+  stackTop().children.push(info);
 }
 
 function filterTasks(tasks: Task[]): Task[] {
@@ -486,9 +542,9 @@ function filterTasks(tasks: Task[]): Task[] {
 // Consumes the registration stack; returns the runnable tests.
 function cloneAndReset(): Task[] {
   let tasks = stackFlatten(stack[0]);
-  if (onlyStack) tasks = tasks.filter((i) => i.test === onlyStack!.test);
+  if (onlyStack) tasks = tasks.filter((i) => i.only);
   tasks = filterTasks(tasks);
-  stack.splice(0, stack.length);
+  stack.length = 0;
   stack.push({ message: '', children: [] });
   onlyStack = undefined;
   return tasks;
@@ -500,59 +556,84 @@ function commonPathLen(a: Task[], b: Task[]): number {
   return i;
 }
 
-function hookPath(suite: Task, hook: AllHookName, pathSep: string = PATH_SEP): string {
-  return suite.path
-    .map((i) => i.message)
-    .concat(suite.message, hook)
-    .filter((i) => i)
-    .join(pathSep);
-}
-
 async function runAllHook(suite: Task, hook: AllHookName, stopAtError: boolean): Promise<boolean> {
-  const fn = suite[hook];
-  if (!fn) return true;
-  try {
-    await fn();
-    return true;
-  } catch (cause) {
-    logFailLine(`${color('red', '✕')} ${hookPath(suite, hook, displaySep())}`, stopAtError);
-    if (stopAtError) throw cause;
-    addToErrorLog(hookPath(suite, hook), cause);
-    return false;
+  const fns = toHooks(suite[hook]);
+  if (!fns.length) return true;
+  let ok = true;
+  let bailError: { value: unknown } | undefined;
+  for (const fn of fns) {
+    try {
+      await fn();
+    } catch (cause) {
+      logFailLine(formatResultLine(taskPath(suite, displaySep(), hook), true), stopAtError);
+      ok = false;
+      if (stopAtError) {
+        if (!bailError) bailError = { value: cause };
+        if (hook === 'beforeAll') throw cause;
+      } else {
+        addToErrorLog(taskPath(suite, PATH_SEP, hook), cause);
+        if (hook === 'beforeAll') return false;
+      }
+    }
   }
+  if (bailError) throw bailError.value;
+  return ok;
 }
 
 async function runTaskList(tasks: Task[], inline: boolean, stopAtError: boolean) {
   const active: Task[] = [];
   const failedBeforeAll = new Set<Task>();
 
-  const closeInactive = async (path: Task[]) => {
+  const closeInactive = async (path: Task[], suppressThrow = false) => {
     const keep = commonPathLen(active, path);
+    let firstErr: { value: unknown } | undefined;
     for (let i = active.length - 1; i >= keep; i--) {
       const suite = active[i];
-      if (!failedBeforeAll.has(suite)) await runAllHook(suite, 'afterAll', stopAtError);
       active.pop();
+      if (!failedBeforeAll.has(suite)) {
+        try {
+          await runAllHook(suite, 'afterAll', stopAtError);
+        } catch (cause) {
+          if (!firstErr) firstErr = { value: cause };
+        }
+      }
     }
+    if (firstErr && !suppressThrow) throw firstErr.value;
   };
 
   const openSuites = async (path: Task[]) => {
     const keep = commonPathLen(active, path);
+    for (let i = 0; i < keep; i++) {
+      if (failedBeforeAll.has(active[i])) return false;
+    }
     for (let i = keep; i < path.length; i++) {
       const suite = path[i];
       active.push(suite);
-      if (!(await runAllHook(suite, 'beforeAll', stopAtError))) {
+      try {
+        if (!(await runAllHook(suite, 'beforeAll', stopAtError))) {
+          failedBeforeAll.add(suite);
+          return false;
+        }
+      } catch (cause) {
         failedBeforeAll.add(suite);
-        return false;
+        throw cause;
       }
     }
-    return !path.some((suite) => failedBeforeAll.has(suite));
+    return true;
   };
 
-  for (const task of tasks) {
-    await closeInactive(task.path);
-    if (task.skip || (await openSuites(task.path))) await runTest(task, inline, stopAtError);
+  let thrown = false;
+  try {
+    for (const task of tasks) {
+      await closeInactive(task.path);
+      if (task.skip || (await openSuites(task.path))) await runTest(task, inline, stopAtError);
+    }
+  } catch (cause) {
+    thrown = true;
+    throw cause;
+  } finally {
+    await closeInactive([], thrown);
   }
-  await closeInactive([]);
 }
 
 function hasAllHooks(info: Task): boolean {
@@ -613,16 +694,17 @@ function splitParallelTasks(tasks: Task[]) {
 const fnToString = Function.prototype.toString;
 function manifestItem(item: StackItem): unknown[] {
   const source = (fn: unknown): string => (typeof fn === 'function' ? fnToString.call(fn) : '');
+  const hooks = (h: EmptyFn | EmptyFn[] | undefined): string[] => toHooks(h).map(source);
   return [
     String(item.message),
     !!item.skip,
     !!item.only,
     !!item.serial,
     source(item.test),
-    source(item.beforeAll),
-    source(item.afterAll),
-    source(item.beforeEach),
-    source(item.afterEach),
+    hooks(item.beforeAll),
+    hooks(item.afterAll),
+    hooks(item.beforeEach),
+    hooks(item.afterEach),
   ];
 }
 
@@ -639,11 +721,10 @@ async function taskFingerprint(parallelTasks: Task[], serialTasks: Task[]): Prom
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function runSequentialFallback(items: Task[], total: number, startTime: number) {
-  isRunning = true;
-  begin(total);
+async function runSequentialFallback(items: Task[], startTime: number) {
+  begin(items.length);
   await runTaskList(items, SEQUENTIAL_INLINE, opts.BAIL);
-  return finalize(total, startTime);
+  return finalize(items.length, startTime);
 }
 
 type ParallelReadyMessage = {
@@ -666,17 +747,27 @@ type ParallelTestsMessage = {
   taskTimings: TaskTiming[];
 };
 
-type ParallelWorkerMessage = ParallelReadyMessage | ParallelTestsMessage;
+type ParallelErrorMessage = {
+  name: 'parallelError';
+  message: string;
+};
+
+type ParallelWorkerMessage = ParallelReadyMessage | ParallelTestsMessage | ParallelErrorMessage;
 
 function isTaskCommand(msg: any): msg is ParallelTaskMessage {
   return !!msg && (msg.name === 'parallelTask' || msg.name === 'parallelSerial');
 }
 
+type TaskWaiter = {
+  promise: Promise<ParallelTaskMessage>;
+  cancel: () => void;
+};
+
 // Worker-side counterpart of SpawnedWorker: one object owns the transport dialect.
 type WorkerChannel = {
   send: (msg: ParallelWorkerMessage) => Promise<void>;
-  receiveTask: () => Promise<ParallelTaskMessage>;
-  exit: () => void;
+  receiveTask: () => TaskWaiter;
+  exit: (code?: number) => void;
 };
 
 function makeWebWorkerChannel(): WorkerChannel {
@@ -699,12 +790,20 @@ function makeWebWorkerChannel(): WorkerChannel {
       g.postMessage(msg);
       return Promise.resolve();
     },
-    receiveTask: () =>
-      queue.length
-        ? Promise.resolve(queue.shift()!)
-        : new Promise((resolve) => {
-            pending = resolve;
-          }),
+    receiveTask: () => {
+      if (queue.length) return { promise: Promise.resolve(queue.shift()!), cancel: () => {} };
+      let resolver: ((msg: ParallelTaskMessage) => void) | undefined;
+      const promise = new Promise<ParallelTaskMessage>((resolve) => {
+        resolver = resolve;
+        pending = resolve;
+      });
+      return {
+        promise,
+        cancel: () => {
+          if (pending === resolver) pending = undefined;
+        },
+      };
+    },
     exit: () => g.close(),
   };
 }
@@ -716,9 +815,10 @@ function makeClusterChannel(): WorkerChannel {
       new Promise((resolve, reject) => {
         proc!.send(msg, (error: Error | null) => (error ? reject(error) : resolve()));
       }),
-    receiveTask: () =>
-      new Promise((resolve, reject) => {
-        const cleanup = () => {
+    receiveTask: () => {
+      let cleanup = () => {};
+      const promise = new Promise<ParallelTaskMessage>((resolve, reject) => {
+        cleanup = () => {
           proc!.off('message', onMessage);
           proc!.off('error', onError);
           proc!.off('disconnect', onDisconnect);
@@ -736,25 +836,34 @@ function makeClusterChannel(): WorkerChannel {
         proc!.on('message', onMessage);
         proc!.once('error', onError);
         proc!.once('disconnect', onDisconnect);
-      }),
-    exit: () => proc!.exit(),
+      });
+      return { promise, cancel: cleanup };
+    },
+    exit: (code = 0) => proc!.exit(code),
   };
+}
+
+function takeQuietCounts(): { quietPassCount?: number; quietFailCount?: number } {
+  if (!quietCounter) return {};
+  const counts = { quietPassCount: quietCounter.pass, quietFailCount: quietCounter.fail };
+  quietCounter.pass = 0;
+  quietCounter.fail = 0;
+  return counts;
 }
 
 async function requestParallelTask(
   channel: WorkerChannel,
   fingerprint: string
 ): Promise<ParallelTaskMessage> {
-  const response = channel.receiveTask();
-  const msg: ParallelReadyMessage = { name: 'parallelReady', fingerprint };
-  if (quietCounter) {
-    msg.quietPassCount = quietCounter.pass;
-    msg.quietFailCount = quietCounter.fail;
-    quietCounter.pass = 0;
-    quietCounter.fail = 0;
+  const waiter = channel.receiveTask();
+  const msg: ParallelReadyMessage = { name: 'parallelReady', fingerprint, ...takeQuietCounts() };
+  try {
+    await channel.send(msg);
+  } catch (err) {
+    waiter.cancel();
+    throw err;
   }
-  await channel.send(msg);
-  return response;
+  return waiter.promise;
 }
 
 async function runParallelWorker(parallelTasks: Task[], serialTasks: Task[]) {
@@ -763,30 +872,42 @@ async function runParallelWorker(parallelTasks: Task[], serialTasks: Task[]) {
   let tasksDone = 0;
   let serialTasksDone = 0;
   if (opts.QUIET) quietCounter = { pass: 0, fail: 0 };
-  for (;;) {
-    const command = await requestParallelTask(channel, fingerprint);
-    if (command.name === 'parallelSerial') {
-      await runTaskList(serialTasks, false, opts.BAIL);
-      serialTasksDone = serialTasks.length;
-      continue; // rejoin the parallel pool instead of idling until the run ends
+  let exitCode = 0;
+  try {
+    for (;;) {
+      const command = await requestParallelTask(channel, fingerprint);
+      if (command.name === 'parallelSerial') {
+        await runTaskList(serialTasks, false, opts.BAIL);
+        serialTasksDone = serialTasks.length;
+        continue; // rejoin the parallel pool instead of idling until the run ends
+      }
+      const taskIndex = command.taskIndex;
+      if (taskIndex === null) break;
+      const task = parallelTasks[taskIndex];
+      if (!task) throw new Error(`internal error: invalid parallel task index: ${taskIndex}`);
+      await runTest(task, false, opts.BAIL);
+      tasksDone++;
     }
-    const taskIndex = command.taskIndex;
-    if (taskIndex === null) break;
-    const task = parallelTasks[taskIndex];
-    if (!task) throw new Error(`internal error: invalid parallel task index: ${taskIndex}`);
-    await runTest(task, false, opts.BAIL);
-    tasksDone++;
+    await channel.send({
+      name: 'parallelTests',
+      tasksDone,
+      serialTasksDone,
+      ...takeQuietCounts(),
+      errorLog,
+      taskTimings,
+    });
+  } catch (err) {
+    exitCode = 1;
+    console.error(err);
+    const message = err instanceof Error ? err.message : String(err);
+    try {
+      await channel.send({ name: 'parallelError', message });
+    } catch (_) {}
+  } finally {
+    channel.exit(exitCode);
   }
-  await channel.send({
-    name: 'parallelTests',
-    tasksDone,
-    serialTasksDone,
-    quietPassCount: quietCounter?.pass,
-    quietFailCount: quietCounter?.fail,
-    errorLog,
-    taskTimings,
-  });
-  channel.exit();
+  // Web Workers do not halt synchronously on self.close(); park so post-run code never runs.
+  await new Promise(() => {});
 }
 
 function logParallelQuietCounts(msg: { quietPassCount?: number; quietFailCount?: number }) {
@@ -857,6 +978,7 @@ async function runPrimaryParallel(
   if (!opts.QUIET) console.log();
   const expectedFingerprint = await taskFingerprint(parallelTasks, serialTasks);
   const workers: SpawnedWorker[] = [];
+  const initTimers = new Set<ReturnType<typeof setTimeout>>();
   let nextTask = 0;
   let tasksDone = 0;
   let serialTasksDone = 0;
@@ -874,23 +996,36 @@ async function runPrimaryParallel(
       // A worker stuck before its first ready message would stall the run forever;
       // unlike slow tests, init has no excuse to take this long.
       const initTimer = setTimeout(() => {
+        initTimers.delete(initTimer);
         const secs = workerInitTimeoutMs / 1000;
         reject(new Error(`Worker ${worker.label} did not initialize within ${secs} sec`));
       }, workerInitTimeoutMs);
+      initTimers.add(initTimer);
       (initTimer as any).unref?.();
-      worker.onError((err) => reject(err));
+      const clearInitTimer = () => {
+        clearTimeout(initTimer);
+        initTimers.delete(initTimer);
+      };
+      worker.onError((err) => {
+        clearInitTimer();
+        reject(err);
+      });
       // Any exit before the results message loses that worker's claimed tasks —
       // crash (nonzero), signal death (OOM kill), or a test calling process.exit(0).
       // After a reject, cleanup kills land here too; the settled promise ignores them.
       worker.onExit((cause) => {
-        clearTimeout(initTimer);
+        clearInitTimer();
         if (reportedResults) return;
         reject(new Error(`Worker ${worker.label} exited before reporting results (${cause})`));
       });
       worker.onMessage((msg) => {
         if (!msg) return;
+        if (msg.name === 'parallelError') {
+          clearInitTimer();
+          return reject(new Error(msg.message));
+        }
         if (msg.name === 'parallelReady') {
-          clearTimeout(initTimer);
+          clearInitTimer();
           if (msg.fingerprint !== expectedFingerprint) {
             const detail = `worker ${worker.label} task list differs from primary`;
             return reject(new Error(`${detail}; test registration must be deterministic`));
@@ -909,7 +1044,7 @@ async function runPrimaryParallel(
         workersDone++;
         tasksDone += msg.tasksDone;
         serialTasksDone += msg.serialTasksDone;
-        msg.errorLog.forEach((item) => errorLog.push(item));
+        errorLog.push(...msg.errorLog);
         taskTimings.push(...msg.taskTimings);
         if (workersDone !== totalW) return;
         resolve();
@@ -926,6 +1061,9 @@ async function runPrimaryParallel(
   } catch (error) {
     workers.forEach((worker) => worker.kill());
     throw error;
+  } finally {
+    initTimers.forEach((timer) => clearTimeout(timer));
+    initTimers.clear();
   }
 }
 
@@ -968,20 +1106,14 @@ function logLongTestReport(): void {
 }
 
 function finalize(total: number, startTime: number) {
-  isRunning = false;
   console.log();
-  const totalFailed = errorLog.length;
   const sec = Math.ceil((Date.now() - startTime) / 1000);
   const tdiff = sec < 60 ? `in ${sec} sec` : `in ${Math.floor(sec / 60)} min ${sec % 60} sec`;
-  if (totalFailed) {
-    if (opts.QUIET) {
-      errorLog.forEach((err) => console.error(err));
-    }
-    if (errorLog.length > 0)
-      throw new Error(`${errorLog.length} of ${total} tests failed ${tdiff}`);
-  } else {
-    console.log(`${color('green', total)} tests passed ${tdiff}`);
+  if (errorLog.length > 0) {
+    if (opts.QUIET) errorLog.forEach((err) => console.error(err));
+    throw new Error(`${errorLog.length} of ${total} tests failed ${tdiff}`);
   }
+  console.log(`${color('green', total)} tests passed ${tdiff}`);
   logLongTestReport();
   return total;
 }
@@ -991,18 +1123,22 @@ async function runTests(forceSequential = false) {
   const generation = runIndex++;
   // Workers replay the whole entry script: run() calls before this worker's
   // generation belong to batches it does not own — consume their registrations, skip.
-  if (workerGeneration !== undefined && generation < workerGeneration) {
-    return cloneAndReset().length;
+  if (workerGeneration !== undefined && generation !== workerGeneration) {
+    return generation < workerGeneration ? cloneAndReset().length : new Promise<number>(() => {});
   }
   if (isRunning) throw new Error('it.run() has already been called, wait for end');
-  errorLog.splice(0, errorLog.length);
-  taskTimings.splice(0, taskTimings.length);
-  // A replay worker always takes the parallel path: its own opts may differ from
-  // the primary's (e.g. a Web Worker without inherited env), but its role does not.
-  const parallel = workerGeneration !== undefined || (!forceSequential && opts.WORKERS !== 1);
-  if (parallel) return runTestsInParallel(generation);
-  const tasks = cloneAndReset();
-  return runSequentialFallback(tasks, tasks.length, Date.now());
+  isRunning = true;
+  try {
+    errorLog.length = 0;
+    taskTimings.length = 0;
+    // A replay worker always takes the parallel path: its own opts may differ from
+    // the primary's (e.g. a Web Worker without inherited env), but its role does not.
+    const parallel = workerGeneration !== undefined || (!forceSequential && opts.WORKERS !== 1);
+    if (parallel) return await runTestsInParallel(generation);
+    return await runSequentialFallback(cloneAndReset(), Date.now());
+  } finally {
+    isRunning = false;
+  }
 }
 
 async function runTestsWhen(importMetaUrl: string) {
@@ -1012,9 +1148,18 @@ async function runTestsWhen(importMetaUrl: string) {
   // was spawned with, so imported test files' runWhen calls stay no-ops.
   if (webWorker !== undefined)
     return importMetaUrl === webWorker.mainModule ? runTests() : undefined;
+  const entry = proc?.argv?.[1];
+  if (typeof entry !== 'string' || !entry) return;
   // @ts-ignore
   const { pathToFileURL } = await imp('node:url');
-  return importMetaUrl === pathToFileURL(proc!.argv[1]).href ? runTests() : undefined;
+  if (importMetaUrl === pathToFileURL(entry).href) return runTests();
+  try {
+    // Resolve symlinks (e.g. /var -> /private/var) to match Node's import.meta.url.
+    // @ts-ignore
+    const { realpathSync } = await imp('node:fs');
+    if (importMetaUrl === pathToFileURL(realpathSync(entry)).href) return runTests();
+  } catch (_) {}
+  return;
 }
 
 // Workers never render inline start/end output
@@ -1033,10 +1178,10 @@ async function runTestsInParallel(generation: number): Promise<number> {
   }
 
   const runtime = await resolveParallelRuntime();
-  if (!runtime || runtime.workers <= 1) return runSequentialFallback(tasks, total, startTime);
+  if (!runtime || runtime.workers <= 1) return runSequentialFallback(tasks, startTime);
 
   const { parallelTasks, serialTasks } = splitParallelTasks(tasks);
-  if (!parallelTasks.length) return runSequentialFallback(serialTasks, total, startTime);
+  if (!parallelTasks.length) return runSequentialFallback(serialTasks, startTime);
 
   const spawnWorker =
     runtime.kind === 'cluster'
@@ -1067,7 +1212,12 @@ async function runTestsInParallel(generation: number): Promise<number> {
  * @param test function, may be async
  */
 const it: TestFunction = (message, test) => register({ message, test, children: [] });
-it.only = (message, test) => register((onlyStack = { message, test, children: [], only: true }));
+it.only = (message, test) => {
+  if (onlyStack) onlyStack.only = false;
+  const item: StackItem = { message, test, children: [], only: true };
+  onlyStack = item;
+  register(item);
+};
 it.skip = (message, test) => register({ message, test, children: [], skip: true });
 it.serial = (message, test) => register({ message, test, children: [], serial: true });
 it.run = runTests;
