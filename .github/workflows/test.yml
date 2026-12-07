@@ -21,112 +21,98 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}-${{ inputs.os }}-${{ inputs.runs-on }}-${{ inputs.node-only }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   node:
     name: Node v${{ matrix.node }}${{ matrix.os != 'ubuntu-26.04-arm' && format(' @ {0}', matrix.os) || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
-        node: [22, 24.15, 26] # LTS
-        os: ${{ fromJSON(inputs.os || '["ubuntu-26.04-arm"]') }} # Fallback for workflow_dispatch, where input defaults don't apply
+        node: [22, 24, 26] # LTS
+        os: ${{ fromJSON(inputs.os || '["ubuntu-26.04-arm"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: ${{ inputs.submodules }}
+          submodules: ${{ format('{0}', inputs.submodules) != 'false' }}
       - name: Use Node.js ${{ matrix.node }}
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           cache: npm
           node-version: ${{ matrix.node }}
       - run: npm ci --ignore-scripts # Block install-time scripts of dependencies
       - run: npm run build --if-present
       - run: npm test
-      - run: npm run test:check --if-present
+      - name: Run test:check
+        if: ${{ matrix.node == 26 && matrix.os == fromJSON(inputs.os || '["ubuntu-26.04-arm"]')[0] }}
+        run: npm run test:check --if-present
   node_tsc:
-    name: Node v${{ matrix.node }} (compiled)
+    name: Node v26 (compiled)
     if: ${{ !inputs.node-only }}
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-26.04-arm' }}
     timeout-minutes: 60
-    strategy:
-      matrix:
-        node: [26] # May 2026 LTS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: ${{ inputs.submodules }}
-      - name: Use Node.js ${{ matrix.node }}
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+          submodules: ${{ format('{0}', inputs.submodules) != 'false' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           cache: npm
-          node-version: ${{ matrix.node }}
-      - run: npm ci --ignore-scripts # Block install-time scripts of dependencies
-      - run: npm run build --if-present
-      - name: Detect package.json scripts
-        id: scripts
+          node-version: 26
+      - name: Run compiled tests
         run: |
-          grep -q '"test:tsc"' package.json && echo "tsc=1" >> "$GITHUB_OUTPUT" || true
-          [ -f test/tsconfig.json ] && echo "tsconfig=1" >> "$GITHUB_OUTPUT" || true
-      - name: Run test:tsc
-        if: steps.scripts.outputs.tsc
-        run: npm run test:tsc
-      - name: Run test (tsc, derived from test/tsconfig.json)
-        if: ${{ !steps.scripts.outputs.tsc && steps.scripts.outputs.tsconfig }}
-        run: cd test && npx tsc && node compiled/test/index.js
+          set -euo pipefail
+          has_tsc=$(node -e 'console.log(Boolean(JSON.parse(require("node:fs").readFileSync("./package.json","utf8")).scripts?.["test:tsc"]))')
+          [ "$has_tsc" = true ] || [ -f test/tsconfig.json ] || exit 0
+          npm ci --ignore-scripts
+          npm run build --if-present
+          if [ "$has_tsc" = true ]; then npm run test:tsc; else cd test && npx --no-install tsc && node compiled/test/index.js; fi
   bun:
     name: Bun
     if: ${{ !inputs.node-only }}
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-26.04-arm' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: ${{ inputs.submodules }}
+          submodules: ${{ format('{0}', inputs.submodules) != 'false' }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: latest
-      - name: Detect package.json scripts
-        id: scripts
+          bun-version: "1.4"
+      - name: Run Bun tests
         run: |
-          grep -q '"test:bun"' package.json && echo "bun=1" >> "$GITHUB_OUTPUT" || true
-          echo "test_file=$(node -e "const s=(require('./package.json').scripts||{}).test||''; const m=s.match(/^node\s+(.+)$/); console.log(m?m[1]:'')")" >> "$GITHUB_OUTPUT"
-      - run: bun install
-      - run: bun run --if-present build
-      - name: Run test:bun
-        if: steps.scripts.outputs.bun
-        run: bun run test:bun
-      - name: Run test (bun, derived from "test" script)
-        if: ${{ !steps.scripts.outputs.bun && steps.scripts.outputs.test_file }}
-        run: bun ${{ steps.scripts.outputs.test_file }}
+          set -euo pipefail
+          out=$(bun -e 'const s=JSON.parse(require("node:fs").readFileSync("./package.json","utf8")).scripts||{}; const m=(s.test||"").match(/^node\s+([a-zA-Z0-9_.][a-zA-Z0-9_./-]*\.[cm]?[jt]s)$/); console.log(Boolean(s["test:bun"]), m?m[1]:"")')
+          read -r has_bun test_file <<< "$out"
+          [ "$has_bun" = true ] || [ -n "$test_file" ] || exit 0
+          bun install --ignore-scripts
+          bun run --if-present build
+          if [ "$has_bun" = true ]; then bun run test:bun; else bun "$test_file"; fi
   deno:
     name: Deno
     if: ${{ !inputs.node-only }}
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-26.04-arm' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: ${{ inputs.submodules }}
+          submodules: ${{ format('{0}', inputs.submodules) != 'false' }}
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: lts
-      - name: Detect package.json scripts
-        id: scripts
+      - name: Run Deno tests
         run: |
-          grep -q '"test:deno"' package.json && echo "deno=1" >> "$GITHUB_OUTPUT" || true
-          grep -q '"build"' package.json && echo "build=1" >> "$GITHUB_OUTPUT" || true
-          echo "test_file=$(node -e "const s=(require('./package.json').scripts||{}).test||''; const m=s.match(/^node\s+(.+)$/); console.log(m?m[1]:'')")" >> "$GITHUB_OUTPUT"
-      - run: deno install
-      - name: Run build
-        if: steps.scripts.outputs.build
-        run: deno task build
-      - name: Run test:deno
-        if: steps.scripts.outputs.deno
-        run: deno task test:deno
-      - name: Run test (deno, derived from "test" script)
-        if: ${{ !steps.scripts.outputs.deno && steps.scripts.outputs.test_file }}
-        run: deno --allow-env --allow-read ${{ steps.scripts.outputs.test_file }}
+          set -euo pipefail
+          out=$(deno eval 'const s=JSON.parse(Deno.readTextFileSync("./package.json")).scripts||{}; const m=(s.test||"").match(/^node\s+([a-zA-Z0-9_.][a-zA-Z0-9_./-]*\.[cm]?[jt]s)$/); console.log(Boolean(s["test:deno"]), Boolean(s.build), m?m[1]:"")')
+          read -r has_deno has_build test_file <<< "$out"
+          [ "$has_deno" = true ] || [ -n "$test_file" ] || exit 0
+          deno install # Lifecycle scripts blocked by default
+          if [ "$has_build" = true ]; then deno task build; fi
+          if [ "$has_deno" = true ]; then deno task test:deno; else deno --allow-env --allow-read "$test_file"; fi

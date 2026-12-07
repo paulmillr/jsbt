@@ -1,49 +1,110 @@
 name: Publish release
 on:
   release:
-    types: [created]
+    types: [published]
   workflow_call: # Consumers call this from their own release workflows
-permissions:
-  contents: read
-  id-token: write # For OIDC Trusted Publishing
+permissions: {}
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
-  publish-npm-jsr: # Publish to NPM; also to JSR if jsr.json exists
-    name: Publish to NPM and JSR
+  build:
+    name: Build and validate
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      allow_slow_types: ${{ steps.validate.outputs.allow_slow_types }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # Remove git token after fetch
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          registry-url: "https://registry.npmjs.org"
-          node-version: 24.19.0 # Relevant as per May 2026, must be specific for determinism.
+          node-version: 24.23.0 # Relevant as per Dec 2026, must be specific for determinism.
           package-manager-cache: false # Mitigate cache poisoning
-      - run: npm install -g npm@12.0.2 # For staged publishing
       - run: npm ci --ignore-scripts # Block install-time scripts of dependencies
       - run: npm run build --if-present
-      - name: Ensure NPM version has not been published yet
-        run: npm publish --dry-run
-      - name: Ensure NPM version matches git tag
+      - name: Validate and pack
+        id: validate
         env:
           GIT_TAG: ${{ github.event.release.tag_name }} # Via env to avoid shell injection
         run: |
-          VER1=$(node -e 'console.log(require("./package.json").version)')
-          echo "npm $VER1, git $GIT_TAG"
-          if [ -z "$GIT_TAG" ]; then
-            echo "No git tag (manual or workflow_call run), skipping check"
-          else
-            [[ $VER1 == "$GIT_TAG" ]] || { echo "NPM-Git version mismatch, exiting..."; exit 1; }
+          set -euo pipefail
+          slow=$(node --input-type=module -e '
+            import fs from "node:fs";
+            const read = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
+            const { name, version: ver } = read("./package.json");
+            if (typeof name !== "string" || !name || typeof ver !== "string" || !ver) process.exit(1);
+            const tag = process.env.GIT_TAG || "";
+            console.error(`npm ${ver}, git ${tag || "(none)"}`);
+            if (tag && ver !== tag) { console.error("NPM-Git version mismatch"); process.exit(1); }
+            let slow = false;
+            if (fs.existsSync("./jsr.json")) {
+              const jsr = read("./jsr.json");
+              console.error(`npm ${ver}, jsr ${jsr.version}`);
+              if (typeof jsr.version !== "string" || !jsr.version || ver !== jsr.version) { console.error("NPM-JSR version mismatch"); process.exit(1); }
+              slow = Boolean(jsr.allowSlowTypes);
+            }
+            const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, { headers: { accept: "application/vnd.npm.install-v1+json" } });
+            if (res.status !== 404 && (!res.ok || Object.hasOwn((await res.json()).versions || {}, ver))) {
+              console.error(`NPM check failed (HTTP ${res.status}, or ${name}@${ver} already published)`);
+              process.exit(1);
+            }
+            console.log(slow);
+          ')
+          echo "allow_slow_types=$slow" >> "$GITHUB_OUTPUT"
+          npm publish --dry-run
+          mkdir -p "$RUNNER_TEMP/pkg"
+          npm pack --pack-destination "$RUNNER_TEMP/pkg"
+          shopt -s nullglob
+          tgz=("$RUNNER_TEMP/pkg"/*.tgz)
+          if [ "${#tgz[@]}" -ne 1 ]; then echo "Expected 1 tarball, found ${#tgz[@]}"; exit 1; fi
+          mv "${tgz[0]}" "$RUNNER_TEMP/pkg/package.tgz"
+          if [ -f jsr.json ]; then
+            npm install -g --ignore-scripts jsr@0.14.3
+            args=(--dry-run)
+            if [ "$slow" = true ]; then args+=(--allow-slow-types); fi
+            jsr publish "${args[@]}"
+            tar --exclude=./node_modules -czf "$RUNNER_TEMP/pkg/jsr.tar.gz" .
           fi
-      - name: Publish to JSR if jsr.json exists
-        run: | # Use flag --allow-slow-types if it's present in ./jsr.json
-          VER1=$(node -e 'console.log(require("./package.json").version)')
-          VER2=$(node -e 'console.log(require("./jsr.json").version)')
-          echo "npm $VER1, jsr $VER2"
-          [[ $VER1 == $VER2 ]] || { echo "NPM-JSR version mismatch, exiting..."; exit 1; }
-          SLOW_TYPES=$(node -e 'console.log(require("./jsr.json").allowSlowTypes ? "--allow-slow-types" : "")')
-          npm install -g jsr@0.14.3
-          jsr publish $SLOW_TYPES
-        if: ${{ hashFiles('jsr.json') != '' }}
-      - run: npm stage publish --access public
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-pkg
+          path: ${{ runner.temp }}/pkg
+          retention-days: 1
+          if-no-files-found: error
+  publish: # Publish to NPM (staged) first, then to JSR if jsr.json exists
+    name: Publish to NPM and JSR
+    needs: build
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    permissions:
+      id-token: write # For OIDC Trusted Publishing
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.23.0 # Relevant as per Dec 2026, must be specific for determinism.
+          package-manager-cache: false # Mitigate cache poisoning
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-pkg
+          path: ${{ runner.temp }}/pkg
+      - name: Publish to NPM and JSR
+        env:
+          ALLOW_SLOW_TYPES: ${{ needs.build.outputs.allow_slow_types }}
+        run: |
+          set -euo pipefail
+          npm install -g --ignore-scripts npm@12.2.3 # For staged publishing
+          npm stage publish "$RUNNER_TEMP/pkg/package.tgz" --access public
+          if [ -f "$RUNNER_TEMP/pkg/jsr.tar.gz" ]; then
+            mkdir -p "$RUNNER_TEMP/jsr"
+            tar -xzf "$RUNNER_TEMP/pkg/jsr.tar.gz" -C "$RUNNER_TEMP/jsr"
+            npm install -g --ignore-scripts jsr@0.14.3
+            args=()
+            if [ "$ALLOW_SLOW_TYPES" = true ]; then args+=(--allow-slow-types); fi
+            cd "$RUNNER_TEMP/jsr"
+            jsr publish "${args[@]}"
+          fi
